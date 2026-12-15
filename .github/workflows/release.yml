@@ -290,8 +290,15 @@ jobs:
           echo "OK: $DMG ($SIZE bytes)"
 
           # Single-arch electron-builder uses release/mac; dual-arch used release/mac-arm64.
-          APP="$(find release/mac-arm64 release/mac -maxdepth 2 -name 'Benchy.app' -type d 2>/dev/null | head -1)"
-          test -d "$APP"
+          # Do not pass missing dirs to find under pipefail — find exits 1 if a root is absent.
+          APP=""
+          for dir in release/mac-arm64 release/mac; do
+            if [[ -d "$dir/Benchy.app" ]]; then
+              APP="$dir/Benchy.app"
+              break
+            fi
+          done
+          [[ -n "$APP" && -d "$APP" ]] || { echo "::error::Benchy.app not found under release/mac-arm64 or release/mac"; ls -la release || true; exit 1; }
           echo "Using app bundle: $APP"
           BIN="$APP/Contents/MacOS/Benchy"
           test -f "$BIN"
@@ -411,8 +418,15 @@ jobs:
           echo "OK: $DMG ($SIZE bytes)"
 
           # Single-arch electron-builder uses release/mac; dual-arch used release/mac-x64.
-          APP="$(find release/mac-x64 release/mac -maxdepth 2 -name 'Benchy.app' -type d 2>/dev/null | head -1)"
-          test -d "$APP"
+          # Do not pass missing dirs to find under pipefail — find exits 1 if a root is absent.
+          APP=""
+          for dir in release/mac-x64 release/mac; do
+            if [[ -d "$dir/Benchy.app" ]]; then
+              APP="$dir/Benchy.app"
+              break
+            fi
+          done
+          [[ -n "$APP" && -d "$APP" ]] || { echo "::error::Benchy.app not found under release/mac-x64 or release/mac"; ls -la release || true; exit 1; }
           echo "Using app bundle: $APP"
           BIN="$APP/Contents/MacOS/Benchy"
           test -f "$BIN"
