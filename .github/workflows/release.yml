@@ -1,49 +1,244 @@
 name: Release
 
 # SINGLE SOURCE OF TRUTH for releases.
-# Triggered ONLY by version tags pushed via `npm run release` (scripts/release.mjs).
+# Triggered by:
+#   1) version tags pushed via `npm run release` (scripts/release.mjs)
+#   2) workflow_dispatch for recovery / partial rebuilds of an existing tag
+#
 # This is the ONLY workflow allowed to build installers and create GitHub Releases.
 #
-# Produces three installers:
-#   - macOS Apple Silicon (arm64) DMG
-#   - macOS Intel (x64) DMG
-#   - Windows NSIS (.exe)
+# Produces three installers on independent jobs:
+#   - macOS Apple Silicon (arm64) DMG  → runs-on: macos-15
+#   - macOS Intel (x64) DMG           → runs-on: macos-15-intel
+#   - Windows NSIS (.exe)             → runs-on: windows-latest
 #
-# Both mac arches are built in one macos job (electron-builder cross-compiles
-# x64 Electron on arm64 runners). Windows stays on windows-latest because the
-# NSIS toolchain and any native deps are more reliable on a real Windows runner.
+# Architecture notes:
+#   Native per-arch macOS runners are required because the Colony Auto Count
+#   sidecar is a PyInstaller binary that must match the target architecture.
+#   Cross-building x64 on arm64 (Rosetta) is fragile. Splitting also isolates
+#   runner-capacity failures so a Windows success is never discarded when
+#   macOS runners are unavailable.
+#
+# Important for recovery:
+#   All setup steps are inlined (no local composite actions) so
+#   workflow_dispatch from main can check out an older tag that predates
+#   workflow helper files and still build successfully.
+#
+# Publish policy:
+#   Installers are staged into a *draft* release. The release is only marked
+#   public when all required platform artifacts are present and valid, unless
+#   an explicit partial-public prerelease is requested via workflow_dispatch.
+
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build/release (e.g. v1.2.0). Do not create a new tag.'
+        required: true
+        type: string
+      platforms:
+        description: 'Comma-separated platforms to build: mac-arm64, mac-x64, win (default: all)'
+        required: false
+        default: 'mac-arm64,mac-x64,win'
+        type: string
+      previous_run_id:
+        description: 'Optional prior Actions run ID whose artifacts should be reused (e.g. successful Windows build)'
+        required: false
+        default: ''
+        type: string
+      publish_mode:
+        description: 'When all required assets exist: draft (keep draft), release (publish), or prerelease'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - draft
+          - release
+          - prerelease
+      allow_partial_public:
+        description: 'If true and publish_mode=prerelease, publish an incomplete set as a clearly marked prerelease. Never publishes a partial full release.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+  actions: read
+
+concurrency:
+  # One release orchestration per tag — prevents racing asset uploads.
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # App build toolchain (Electron). Distinct from the Node runtime inside Actions.
+  APP_NODE_VERSION: '22.13.0'
 
 jobs:
-  build-mac:
-    name: macOS DMG (arm64 + x64)
-    runs-on: macos-latest
+  # ---------------------------------------------------------------------------
+  # Resolve tag + which platforms to build (shared by all build jobs).
+  # ---------------------------------------------------------------------------
+  resolve:
+    name: Resolve release inputs
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.out.outputs.tag }}
+      version: ${{ steps.out.outputs.version }}
+      commit_sha: ${{ steps.out.outputs.commit_sha }}
+      build_mac_arm64: ${{ steps.out.outputs.build_mac_arm64 }}
+      build_mac_x64: ${{ steps.out.outputs.build_mac_x64 }}
+      build_win: ${{ steps.out.outputs.build_win }}
+      previous_run_id: ${{ steps.out.outputs.previous_run_id }}
+      publish_mode: ${{ steps.out.outputs.publish_mode }}
+      allow_partial_public: ${{ steps.out.outputs.allow_partial_public }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      # Resolve the immutable application commit for the tag. Workflow YAML itself
+      # comes from the dispatch ref (main) / tagged commit for tag pushes; app
+      # builds always check out commit_sha below — never "whatever is on main".
+      - name: Checkout tag (resolve commit only)
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 1
+
+      - name: Compute inputs + pin release commit
+        id: out
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+            PLATFORMS="${{ inputs.platforms }}"
+            PREV="${{ inputs.previous_run_id }}"
+            MODE="${{ inputs.publish_mode }}"
+            PARTIAL="${{ inputs.allow_partial_public }}"
+          else
+            TAG="${{ github.ref_name }}"
+            PLATFORMS="mac-arm64,mac-x64,win"
+            PREV=""
+            # Tag pushes stage as draft, then promote to a full release only
+            # when every required platform artifact is present.
+            MODE="release"
+            PARTIAL="false"
+          fi
+
+          TAG="${TAG#refs/tags/}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]]; then
+            echo "::error::Invalid tag '$TAG' (expected vMAJOR.MINOR.PATCH…)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [[ "$PKG_VERSION" != "$VERSION" ]]; then
+            echo "::error::package.json version ($PKG_VERSION) does not match tag version ($VERSION) at $COMMIT_SHA"
+            exit 1
+          fi
+          echo "Pinned application commit: $COMMIT_SHA (tag $TAG, package.json $PKG_VERSION)"
+
+          PLATFORMS="$(echo "$PLATFORMS" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+          if [[ -z "$PLATFORMS" || "$PLATFORMS" == "all" ]]; then
+            PLATFORMS="mac-arm64,mac-x64,win"
+          fi
+
+          want() { [[ ",$PLATFORMS," == *",$1,"* ]]; }
+
+          BUILD_MAC_ARM64=false
+          BUILD_MAC_X64=false
+          BUILD_WIN=false
+          want mac-arm64 && BUILD_MAC_ARM64=true
+          want mac-x64 && BUILD_MAC_X64=true
+          want win && BUILD_WIN=true
+
+          if [[ "$BUILD_MAC_ARM64" != true && "$BUILD_MAC_X64" != true && "$BUILD_WIN" != true ]]; then
+            echo "::error::No platforms selected (got platforms='$PLATFORMS')"
+            exit 1
+          fi
+
+          # If reusing artifacts, they must come from the same application commit.
+          if [[ -n "$PREV" ]]; then
+            PREV_SHA="$(gh api "repos/${{ github.repository }}/actions/runs/${PREV}" --jq .head_sha)"
+            PREV_BRANCH="$(gh api "repos/${{ github.repository }}/actions/runs/${PREV}" --jq .head_branch)"
+            echo "previous_run=$PREV head_sha=$PREV_SHA head_branch=$PREV_BRANCH"
+            if [[ "$PREV_SHA" != "$COMMIT_SHA" ]]; then
+              echo "::error::previous_run_id=$PREV was built from $PREV_SHA, but tag $TAG is $COMMIT_SHA. Refusing to mix application commits."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "commit_sha=$COMMIT_SHA"
+            echo "build_mac_arm64=$BUILD_MAC_ARM64"
+            echo "build_mac_x64=$BUILD_MAC_X64"
+            echo "build_win=$BUILD_WIN"
+            echo "previous_run_id=$PREV"
+            echo "publish_mode=$MODE"
+            echo "allow_partial_public=$PARTIAL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "tag=$TAG version=$VERSION commit_sha=$COMMIT_SHA"
+          echo "build: mac-arm64=$BUILD_MAC_ARM64 mac-x64=$BUILD_MAC_X64 win=$BUILD_WIN"
+          echo "publish_mode=$MODE allow_partial_public=$PARTIAL previous_run_id=${PREV:-none}"
+
+  # ---------------------------------------------------------------------------
+  # macOS Apple Silicon DMG
+  # ---------------------------------------------------------------------------
+  build-mac-arm64:
+    name: macOS DMG (arm64)
+    needs: resolve
+    if: needs.resolve.outputs.build_mac_arm64 == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+
+      - name: Verify checked-out commit + package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="${{ needs.resolve.outputs.commit_sha }}"
+          ACTUAL="$(git rev-parse HEAD)"
+          [[ "$ACTUAL" == "$EXPECTED" ]] || { echo "::error::HEAD $ACTUAL != expected $EXPECTED"; exit 1; }
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          [[ "$PKG_VERSION" == "${{ needs.resolve.outputs.version }}" ]] || {
+            echo "::error::package.json version $PKG_VERSION != ${{ needs.resolve.outputs.version }}"
+            exit 1
+          }
+          echo "OK: building from $ACTUAL (v$PKG_VERSION)"
+
+      - name: Confirm runner architecture is arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "uname -m=$ARCH"
+          [[ "$ARCH" == "arm64" ]] || { echo "::error::Expected arm64 runner, got $ARCH"; exit 1; }
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 22.13.0
+          node-version: ${{ env.APP_NODE_VERSION }}
           cache: npm
+          package-manager-cache: false
 
-      # Pin npm to the exact version declared in package.json "packageManager"
-      # (the version that generated package-lock.json). Node 22.13 ships npm 10.x,
-      # whose resolver disagrees with the npm 11 lockfile and causes the
-      # @emnapi/* "missing from lock file" npm ci failures.
       - name: Pin npm to packageManager version
         shell: bash
         run: |
+          set -euo pipefail
           NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
           npm i -g "npm@${NPM_VERSION}"
-          npm -v
+          echo "node=$(node -v) npm=$(npm -v)"
 
       - name: Install dependencies (npm ci — strict, lockfile-pinned)
         run: npm ci
@@ -54,7 +249,7 @@ jobs:
         run: npm run validate:lock
 
       - name: Setup Python (arm64)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           architecture: arm64
@@ -65,67 +260,218 @@ jobs:
       - name: Freeze Colony Auto Count sidecar (arm64)
         run: npm run build:colony-backend -- --arch arm64
 
-      - name: Setup Python (x64 / Rosetta)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: x64
-
-      - name: Freeze Colony Auto Count sidecar (x64)
-        run: npm run build:colony-backend -- --arch x64
-
-      # Icons are gitignored — must regenerate before electron-builder (CI bypasses
-      # npm run dist:mac / predist:mac by invoking electron-builder directly).
       - name: Generate platform icons
         run: npm run generate-icons
 
       - name: Confirm macOS icon assets exist
         run: |
+          set -euo pipefail
           test -f public/icon.icns
           test -f public/icon.png
           ls -la public/icon.*
 
-      - name: Package macOS DMGs (arm64 + x64, ad-hoc signed, no notarization)
+      - name: Package macOS DMG (arm64, ad-hoc signed, no notarization)
         env:
-          # Prevent partial signing from stray CI keychain identities.
           CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg --arm64 --x64 --publish never
+        run: CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg --arm64 --publish never
 
-      - name: Verify app signatures (fails the release on a broken / missing bundle)
+      - name: Verify app signature + sidecar
         run: npm run verify:mac
 
-      - name: Upload macOS DMG artifacts
-        uses: actions/upload-artifact@v4
+      - name: Verify DMG naming and Mach-O architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          DMG="release/Benchy-${VERSION}-arm64.dmg"
+          test -f "$DMG"
+          SIZE="$(wc -c < "$DMG" | tr -d ' ')"
+          [[ "$SIZE" -gt 1000000 ]] || { echo "::error::DMG too small ($SIZE bytes)"; exit 1; }
+          echo "OK: $DMG ($SIZE bytes)"
+
+          APP="$(find release/mac-arm64 -maxdepth 2 -name 'Benchy.app' -type d | head -1)"
+          test -d "$APP"
+          BIN="$APP/Contents/MacOS/Benchy"
+          test -f "$BIN"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          [[ "$FILE_OUT" == *arm64* ]] || { echo "::error::Binary is not arm64"; exit 1; }
+          echo "OK: Benchy binary is arm64"
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v6
         with:
-          name: mac-dmg
-          path: |
-            release/*.dmg
+          name: mac-dmg-arm64
+          path: release/Benchy-${{ needs.resolve.outputs.version }}-arm64.dmg
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
 
-  build-win:
-    name: Windows NSIS
-    runs-on: windows-latest
+  # ---------------------------------------------------------------------------
+  # macOS Intel DMG
+  # ---------------------------------------------------------------------------
+  build-mac-x64:
+    name: macOS DMG (x64)
+    needs: resolve
+    if: needs.resolve.outputs.build_mac_x64 == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+
+      - name: Verify checked-out commit + package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="${{ needs.resolve.outputs.commit_sha }}"
+          ACTUAL="$(git rev-parse HEAD)"
+          [[ "$ACTUAL" == "$EXPECTED" ]] || { echo "::error::HEAD $ACTUAL != expected $EXPECTED"; exit 1; }
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          [[ "$PKG_VERSION" == "${{ needs.resolve.outputs.version }}" ]] || {
+            echo "::error::package.json version $PKG_VERSION != ${{ needs.resolve.outputs.version }}"
+            exit 1
+          }
+          echo "OK: building from $ACTUAL (v$PKG_VERSION)"
+
+      - name: Confirm runner architecture is x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "uname -m=$ARCH"
+          [[ "$ARCH" == "x86_64" ]] || { echo "::error::Expected x86_64 runner, got $ARCH"; exit 1; }
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 22.13.0
+          node-version: ${{ env.APP_NODE_VERSION }}
           cache: npm
+          package-manager-cache: false
 
-      # Pin npm to the exact version declared in package.json "packageManager"
-      # (the version that generated package-lock.json). Node 22.13 ships npm 10.x,
-      # whose resolver disagrees with the npm 11 lockfile and causes the
-      # @emnapi/* "missing from lock file" npm ci failures.
       - name: Pin npm to packageManager version
         shell: bash
         run: |
+          set -euo pipefail
           NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
           npm i -g "npm@${NPM_VERSION}"
-          npm -v
+          echo "node=$(node -v) npm=$(npm -v)"
+
+      - name: Install dependencies (npm ci — strict, lockfile-pinned)
+        run: npm ci
+        env:
+          HUSKY: '0'
+
+      - name: Validate lockfile is in sync
+        run: npm run validate:lock
+
+      - name: Setup Python (x64)
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Build renderer (Vite)
+        run: npm run build
+
+      - name: Freeze Colony Auto Count sidecar (x64)
+        run: npm run build:colony-backend -- --arch x64
+
+      - name: Generate platform icons
+        run: npm run generate-icons
+
+      - name: Confirm macOS icon assets exist
+        run: |
+          set -euo pipefail
+          test -f public/icon.icns
+          test -f public/icon.png
+          ls -la public/icon.*
+
+      - name: Package macOS DMG (x64, ad-hoc signed, no notarization)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg --x64 --publish never
+
+      - name: Verify app signature + sidecar
+        run: npm run verify:mac
+
+      - name: Verify DMG naming and Mach-O architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          DMG="release/Benchy-${VERSION}-x64.dmg"
+          test -f "$DMG"
+          SIZE="$(wc -c < "$DMG" | tr -d ' ')"
+          [[ "$SIZE" -gt 1000000 ]] || { echo "::error::DMG too small ($SIZE bytes)"; exit 1; }
+          echo "OK: $DMG ($SIZE bytes)"
+
+          APP="$(find release/mac-x64 -maxdepth 2 -name 'Benchy.app' -type d | head -1)"
+          test -d "$APP"
+          BIN="$APP/Contents/MacOS/Benchy"
+          test -f "$BIN"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          if [[ "$FILE_OUT" != *x86_64* && "$FILE_OUT" != *x86-64* ]]; then
+            echo "::error::Binary is not x86_64"
+            exit 1
+          fi
+          echo "OK: Benchy binary is x86_64"
+
+      - name: Upload macOS x64 DMG artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: mac-dmg-x64
+          path: release/Benchy-${{ needs.resolve.outputs.version }}-x64.dmg
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  # ---------------------------------------------------------------------------
+  # Windows NSIS
+  # ---------------------------------------------------------------------------
+  build-win:
+    name: Windows NSIS
+    needs: resolve
+    if: needs.resolve.outputs.build_win == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+
+      - name: Verify checked-out commit + package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="${{ needs.resolve.outputs.commit_sha }}"
+          ACTUAL="$(git rev-parse HEAD)"
+          [[ "$ACTUAL" == "$EXPECTED" ]] || { echo "::error::HEAD $ACTUAL != expected $EXPECTED"; exit 1; }
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          [[ "$PKG_VERSION" == "${{ needs.resolve.outputs.version }}" ]] || {
+            echo "::error::package.json version $PKG_VERSION != ${{ needs.resolve.outputs.version }}"
+            exit 1
+          }
+          echo "OK: building from $ACTUAL (v$PKG_VERSION)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.APP_NODE_VERSION }}
+          cache: npm
+          package-manager-cache: false
+
+      - name: Pin npm to packageManager version
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1]")"
+          npm i -g "npm@${NPM_VERSION}"
+          echo "node=$(node -v) npm=$(npm -v)"
 
       - name: Install dependencies (npm ci — strict, lockfile-pinned)
         run: npm ci
@@ -136,7 +482,7 @@ jobs:
         run: npm run validate:lock
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -146,8 +492,6 @@ jobs:
       - name: Freeze Colony Auto Count sidecar (Windows)
         run: npm run build:colony-backend
 
-      # Icons are gitignored (public/icon.ico etc.). CI invokes electron-builder
-      # directly, so npm's predist:win lifecycle never runs — generate explicitly.
       - name: Generate platform icons
         run: npm run generate-icons
 
@@ -157,7 +501,6 @@ jobs:
           set -euo pipefail
           ls -la public/
           test -f public/icon.ico
-          # electron-builder resolves win.icon relative to project dir (forward slashes OK on Windows)
           node -e "const fs=require('fs'); const p='public/icon.ico'; if(!fs.existsSync(p)) process.exit(1); console.log('icon.ico OK', fs.statSync(p).size, 'bytes')"
 
       - name: Package Windows installer
@@ -167,39 +510,411 @@ jobs:
         shell: bash
         run: npm run verify:win
 
+      - name: Confirm expected installer filename
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          EXE="release/benchy-Setup-${VERSION}.exe"
+          test -f "$EXE"
+          SIZE="$(wc -c < "$EXE" | tr -d ' ')"
+          [[ "$SIZE" -gt 1000000 ]] || { echo "::error::Installer too small ($SIZE bytes)"; exit 1; }
+          echo "OK: $EXE ($SIZE bytes)"
+
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: win-installer
-          path: release/*.exe
+          name: win-installer-x64
+          path: release/benchy-Setup-${{ needs.resolve.outputs.version }}.exe
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
 
-  release:
-    name: Publish GitHub Release
+  # ---------------------------------------------------------------------------
+  # Stage draft release from whatever succeeded (+ optional reused artifacts).
+  # Never publishes a complete-looking release when platforms are missing.
+  # ---------------------------------------------------------------------------
+  stage-release:
+    name: Stage draft release
     needs:
-      - build-mac
+      - resolve
+      - build-mac-arm64
+      - build-mac-x64
       - build-win
+    # Run even when some platform builds failed/skipped so we can stage
+    # whatever succeeded. Do not run if resolve failed or the run was cancelled.
+    if: |
+      always()
+      && !cancelled()
+      && needs.resolve.result == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      complete: ${{ steps.assemble.outputs.complete }}
+      missing: ${{ steps.assemble.outputs.missing }}
+      present: ${{ steps.assemble.outputs.present }}
+      asset_count: ${{ steps.assemble.outputs.asset_count }}
     steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - name: Checkout release commit (metadata only; no workflow helpers required)
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+
+      - name: Download artifacts from this run
+        continue-on-error: true
+        uses: actions/download-artifact@v7
         with:
           path: dist-artifacts
 
-      - name: List artifacts
-        run: find dist-artifacts -type f | sort
-
-      - name: Publish release (installers only — no raw .app / source zips)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Lab Tools ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            dist-artifacts/mac-dmg/*.dmg
-            dist-artifacts/win-installer/*.exe
+      - name: Reuse artifacts from previous run (optional)
+        if: needs.resolve.outputs.previous_run_id != ''
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREV_RUN: ${{ needs.resolve.outputs.previous_run_id }}
+          EXPECTED_SHA: ${{ needs.resolve.outputs.commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREV_SHA="$(gh api "repos/${{ github.repository }}/actions/runs/${PREV_RUN}" --jq .head_sha)"
+          [[ "$PREV_SHA" == "$EXPECTED_SHA" ]] || {
+            echo "::error::Refusing reuse: run $PREV_RUN head_sha=$PREV_SHA != $EXPECTED_SHA"
+            exit 1
+          }
+          mkdir -p dist-artifacts/reused
+          echo "Downloading reusable artifacts from run $PREV_RUN (commit $PREV_SHA)…"
+          # Accept both legacy (win-installer, mac-dmg) and current names / layouts.
+          REUSED_ANY=false
+          for NAME in win-installer win-installer-x64 mac-dmg mac-dmg-arm64 mac-dmg-x64; do
+            if gh run download "$PREV_RUN" -n "$NAME" -D "dist-artifacts/reused/$NAME" 2>/dev/null; then
+              echo "OK: reused artifact '$NAME'"
+              REUSED_ANY=true
+            else
+              echo "skip: artifact '$NAME' not in run $PREV_RUN"
+            fi
+          done
+          if [[ "$REUSED_ANY" != true ]]; then
+            echo "::error::previous_run_id=$PREV_RUN had no reusable installer artifacts"
+            exit 1
+          fi
+          find dist-artifacts/reused -type f | sort
+
+      - name: Assemble + validate required installers
+        id: assemble
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staged
+          PRESENT=()
+          MISSING=()
+
+          find_one() {
+            local pattern="$1"
+            find dist-artifacts -type f -name "$pattern" 2>/dev/null | head -1 || true
+          }
+
+          ARM_NAME="Benchy-${VERSION}-arm64.dmg"
+          X64_NAME="Benchy-${VERSION}-x64.dmg"
+          WIN_NAME="benchy-Setup-${VERSION}.exe"
+
+          copy_if_found() {
+            local label="$1"
+            local dest="$2"
+            shift 2
+            local src=""
+            for pattern in "$@"; do
+              src="$(find_one "$pattern")"
+              if [[ -n "$src" ]]; then
+                break
+              fi
+            done
+            if [[ -z "$src" || ! -f "$src" ]]; then
+              MISSING+=("$label")
+              echo "MISSING: $label"
+              return 0
+            fi
+            # Reject incorrectly versioned filenames (must match dest exactly).
+            if [[ "$(basename "$src")" != "$dest" ]]; then
+              echo "::error::$label basename $(basename "$src") != expected $dest"
+              MISSING+=("$label")
+              return 0
+            fi
+            SIZE="$(wc -c < "$src" | tr -d ' ')"
+            if [[ "$SIZE" -lt 1000000 ]]; then
+              echo "::error::$label found but too small ($SIZE bytes): $src"
+              MISSING+=("$label")
+              return 0
+            fi
+            cp -f "$src" "staged/$dest"
+            PRESENT+=("$label")
+            echo "PRESENT: $label ← $src ($SIZE bytes)"
+          }
+
+          # Exact versioned names only — no bare *.exe / wildcard-version fallbacks.
+          copy_if_found "mac-arm64" "$ARM_NAME" "$ARM_NAME"
+          copy_if_found "mac-x64" "$X64_NAME" "$X64_NAME"
+          copy_if_found "win" "$WIN_NAME" "$WIN_NAME"
+
+          echo "Staged files:"
+          ls -la staged/ || true
+
+          # SHA-256 checksums for every staged installer (not the sums file itself).
+          if compgen -G "staged/*" > /dev/null; then
+            (
+              cd staged
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum -- * > SHA256SUMS.txt
+              else
+                shasum -a 256 -- * > SHA256SUMS.txt
+              fi
+              cat SHA256SUMS.txt
+            )
+          fi
+
+          PRESENT_CSV="$(IFS=,; echo "${PRESENT[*]:-}")"
+          MISSING_CSV="$(IFS=,; echo "${MISSING[*]:-}")"
+          COMPLETE=false
+          if [[ ${#MISSING[@]} -eq 0 && ${#PRESENT[@]} -eq 3 ]]; then
+            COMPLETE=true
+          fi
+
+          {
+            echo "complete=$COMPLETE"
+            echo "present=$PRESENT_CSV"
+            echo "missing=$MISSING_CSV"
+            echo "asset_count=${#PRESENT[@]}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "complete=$COMPLETE present=$PRESENT_CSV missing=$MISSING_CSV"
+
+          if [[ ${#PRESENT[@]} -eq 0 ]]; then
+            echo "::error::No installer artifacts available to stage."
+            exit 1
+          fi
+
+      - name: Ensure draft GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
+          PRESENT: ${{ steps.assemble.outputs.present }}
+          MISSING: ${{ steps.assemble.outputs.missing }}
+          COMPLETE: ${{ steps.assemble.outputs.complete }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TITLE="Lab Tools ${TAG}"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Installers"
+            echo
+            echo "- Present: \`${PRESENT:-none}\`"
+            echo "- Missing: \`${MISSING:-none}\`"
+            echo "- Complete set: \`${COMPLETE}\`"
+            echo
+            if [[ "$COMPLETE" != "true" ]]; then
+              echo "> **Draft / incomplete.** This release is not final until macOS arm64, macOS x64, and Windows installers are all present."
+              echo
+            fi
+            echo "Built from tag \`${TAG}\` (app version ${VERSION})."
+            echo "Application source commit: \`${COMMIT_SHA}\`."
+            echo
+            echo "macOS builds are ad-hoc signed (unsigned distribution) and not notarized."
+            echo
+            echo "See \`SHA256SUMS.txt\` for installer checksums."
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — updating notes."
+            CURRENT_DRAFT="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            if [[ "$CURRENT_DRAFT" == "true" ]]; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --draft
+            else
+              # Existing published release: refresh notes only; never silently
+              # convert a published release back to draft here.
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
+            fi
+          else
+            gh release create "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --draft \
+              --verify-tag
+          fi
+
+      - name: Upload staged assets (skip identical; replace only on size change)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t EXISTING_ARR < <(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          asset_exists() {
+            local needle="$1" name
+            for name in "${EXISTING_ARR[@]:-}"; do
+              [[ "$name" == "$needle" ]] && return 0
+            done
+            return 1
+          }
+          shopt -s nullglob
+          for f in staged/*; do
+            base="$(basename "$f")"
+            local_size="$(wc -c < "$f" | tr -d ' ')"
+            if asset_exists "$base"; then
+              remote_size="$(gh release view "$TAG" --json assets --jq ".assets[] | select(.name==\"$base\") | .size")"
+              if [[ "$remote_size" == "$local_size" ]]; then
+                echo "SKIP unchanged asset: $base ($local_size bytes)"
+                continue
+              fi
+              echo "REPLACE asset (size changed $remote_size → $local_size): $base"
+              gh release upload "$TAG" "$f" --clobber
+            else
+              echo "UPLOAD new asset: $base ($local_size bytes)"
+              gh release upload "$TAG" "$f"
+            fi
+          done
+
+  # ---------------------------------------------------------------------------
+  # Finalize: promote draft → public only when the full set is present.
+  # ---------------------------------------------------------------------------
+  finalize-release:
+    name: Finalize GitHub Release
+    needs:
+      - resolve
+      - stage-release
+    if: |
+      always()
+      && !cancelled()
+      && needs.resolve.result == 'success'
+      && needs.stage-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide publish outcome
+        id: decide
+        env:
+          COMPLETE: ${{ needs.stage-release.outputs.complete }}
+          MISSING: ${{ needs.stage-release.outputs.missing }}
+          PRESENT: ${{ needs.stage-release.outputs.present }}
+          MODE: ${{ needs.resolve.outputs.publish_mode }}
+          PARTIAL: ${{ needs.resolve.outputs.allow_partial_public }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "complete=$COMPLETE present=$PRESENT missing=$MISSING mode=$MODE partial=$PARTIAL"
+
+          if [[ "$COMPLETE" == "true" ]]; then
+            case "$MODE" in
+              draft)
+                echo "outcome=keep-draft" >> "$GITHUB_OUTPUT"
+                echo "Full asset set ready — leaving release as draft (publish_mode=draft)."
+                ;;
+              prerelease)
+                echo "outcome=prerelease" >> "$GITHUB_OUTPUT"
+                ;;
+              release|*)
+                echo "outcome=publish" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+            exit 0
+          fi
+
+          if [[ "$PARTIAL" == "true" && "$MODE" == "prerelease" ]]; then
+            echo "outcome=partial-prerelease" >> "$GITHUB_OUTPUT"
+            echo "::warning::Publishing PARTIAL prerelease for $TAG (missing: $MISSING)"
+            exit 0
+          fi
+
+          echo "outcome=incomplete-fail" >> "$GITHUB_OUTPUT"
+          echo "::error::Release $TAG is incomplete (missing: ${MISSING:-unknown}). Draft retained; not publishing as a complete release."
+          echo "Re-run only the failed platform job(s), or workflow_dispatch with platforms=<failed> and previous_run_id=<this-or-prior-run>."
+          exit 1
+
+      - name: Apply release visibility
+        if: steps.decide.outputs.outcome != 'incomplete-fail' && steps.decide.outputs.outcome != 'keep-draft'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          OUTCOME: ${{ steps.decide.outputs.outcome }}
+          MISSING: ${{ needs.stage-release.outputs.missing }}
+          PRESENT: ${{ needs.stage-release.outputs.present }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$OUTCOME" in
+            publish)
+              gh release edit "$TAG" --draft=false --prerelease=false \
+                --title "Lab Tools ${TAG}"
+              echo "Published full release $TAG"
+              ;;
+            prerelease)
+              gh release edit "$TAG" --draft=false --prerelease \
+                --title "Lab Tools ${TAG}"
+              echo "Published prerelease $TAG"
+              ;;
+            partial-prerelease)
+              gh release edit "$TAG" --draft=false --prerelease \
+                --title "Lab Tools ${TAG} (PARTIAL — missing ${MISSING})"
+              NOTES="$(gh release view "$TAG" --json body --jq .body)"
+              {
+                echo "> ⚠️ **PARTIAL PRERELEASE** — missing installers: \`${MISSING}\`. Present: \`${PRESENT}\`. Not a complete ${TAG} release."
+                echo
+                echo "$NOTES"
+              } | gh release edit "$TAG" --notes-file -
+              echo "Published PARTIAL prerelease $TAG"
+              ;;
+            *)
+              echo "No visibility change for outcome=$OUTCOME"
+              ;;
+          esac
+
+      - name: Verify published release assets
+        if: steps.decide.outputs.outcome == 'publish' || steps.decide.outputs.outcome == 'prerelease'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSETS="$(gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '{draft:.isDraft,prerelease:.isPrerelease,names:[.assets[].name],sizes:[.assets[]|{name,size}]}')"
+          echo "$ASSETS"
+          DRAFT="$(echo "$ASSETS" | jq -r .draft)"
+          [[ "$DRAFT" == "false" ]] || { echo "::error::Release still draft after publish"; exit 1; }
+          for name in \
+            "Benchy-${VERSION}-arm64.dmg" \
+            "Benchy-${VERSION}-x64.dmg" \
+            "benchy-Setup-${VERSION}.exe" \
+            "SHA256SUMS.txt"
+          do
+            echo "$ASSETS" | jq -e --arg n "$name" '.names | index($n) != null' >/dev/null \
+              || { echo "::error::Missing release asset: $name"; exit 1; }
+          done
+          echo "OK: public release $TAG has all required assets"
+
+      - name: Summarize
+        if: always()
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
+          COMPLETE: ${{ needs.stage-release.outputs.complete }}
+          PRESENT: ${{ needs.stage-release.outputs.present }}
+          MISSING: ${{ needs.stage-release.outputs.missing }}
+          OUTCOME: ${{ steps.decide.outputs.outcome }}
+        shell: bash
+        run: |
+          {
+            echo "## Release ${TAG}"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Commit | \`${COMMIT_SHA}\` |"
+            echo "| Complete | \`${COMPLETE}\` |"
+            echo "| Present | \`${PRESENT}\` |"
+            echo "| Missing | \`${MISSING:-none}\` |"
+            echo "| Outcome | \`${OUTCOME:-n/a}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

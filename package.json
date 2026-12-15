@@ -46,6 +46,7 @@
     "verify:mac": "bash scripts/verify-mac.sh",
     "verify:win": "bash scripts/verify-win.sh",
     "validate:lock": "node scripts/validate-lockfile.mjs",
+    "validate:release-workflow": "node scripts/validate-release-workflow.mjs",
     "sync": "bash scripts/sync-deps.sh",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
     "electron:build:mac": "npm run build && npm run dist:mac",
