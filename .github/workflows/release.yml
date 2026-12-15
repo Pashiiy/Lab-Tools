@@ -881,29 +881,32 @@ jobs:
           OUTCOME: ${{ steps.decide.outputs.outcome }}
           MISSING: ${{ needs.stage-release.outputs.missing }}
           PRESENT: ${{ needs.stage-release.outputs.present }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
+          # -R is required: this job has no checkout / .git, and gh otherwise
+          # tries to infer the repo from git and fails.
           case "$OUTCOME" in
             publish)
-              gh release edit "$TAG" --draft=false --prerelease=false \
+              gh release edit "$TAG" -R "$REPO" --draft=false --prerelease=false \
                 --title "Lab Tools ${TAG}"
               echo "Published full release $TAG"
               ;;
             prerelease)
-              gh release edit "$TAG" --draft=false --prerelease \
+              gh release edit "$TAG" -R "$REPO" --draft=false --prerelease \
                 --title "Lab Tools ${TAG}"
               echo "Published prerelease $TAG"
               ;;
             partial-prerelease)
-              gh release edit "$TAG" --draft=false --prerelease \
+              gh release edit "$TAG" -R "$REPO" --draft=false --prerelease \
                 --title "Lab Tools ${TAG} (PARTIAL — missing ${MISSING})"
-              NOTES="$(gh release view "$TAG" --json body --jq .body)"
+              NOTES="$(gh release view "$TAG" -R "$REPO" --json body --jq .body)"
               {
                 echo "> ⚠️ **PARTIAL PRERELEASE** — missing installers: \`${MISSING}\`. Present: \`${PRESENT}\`. Not a complete ${TAG} release."
                 echo
                 echo "$NOTES"
-              } | gh release edit "$TAG" --notes-file -
+              } | gh release edit "$TAG" -R "$REPO" --notes-file -
               echo "Published PARTIAL prerelease $TAG"
               ;;
             *)
@@ -917,10 +920,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve.outputs.tag }}
           VERSION: ${{ needs.resolve.outputs.version }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          ASSETS="$(gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '{draft:.isDraft,prerelease:.isPrerelease,names:[.assets[].name],sizes:[.assets[]|{name,size}]}')"
+          ASSETS="$(gh release view "$TAG" -R "$REPO" --json isDraft,isPrerelease,assets --jq '{draft:.isDraft,prerelease:.isPrerelease,names:[.assets[].name],sizes:[.assets[]|{name,size}]}')"
           echo "$ASSETS"
           DRAFT="$(echo "$ASSETS" | jq -r .draft)"
           [[ "$DRAFT" == "false" ]] || { echo "::error::Release still draft after publish"; exit 1; }
