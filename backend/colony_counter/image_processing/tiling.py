@@ -16,6 +16,8 @@ from .stability import stability_detect
 from .candidates import extract_component_mask, split_merged_region
 from .classification import classify_colonies
 from .confidence import score_and_threshold
+from .preprocessing import IMAGING_GELBOX, IMAGING_IPHONE
+from .dense_repass import dense_region_repass
 
 
 @dataclass
@@ -84,6 +86,8 @@ def _process_tile(
     neighbor_ests: list[dict],
     global_density: str,
     global_fill: float = 0.25,
+    imaging_mode: str = IMAGING_IPHONE,
+    bit_depth: int = 8,
 ) -> dict:
     x0, y0, x1, y1 = tile.x0, tile.y0, tile.x1, tile.y1
     gr = gray_raw[y0:y1, x0:x1]
@@ -111,6 +115,16 @@ def _process_tile(
     params["density_mode"] = density
     params["fill_ratio"] = float(global_fill)
     params["max_area_keep"] = float(est["area"] * 80.0)
+    params["imaging_mode"] = imaging_mode
+    params["bit_depth"] = int(bit_depth)
+    # 8-bit gel-box previews: phone-like seed spacing (topology oversplits on PNG).
+    # 16-bit TIFF may keep tighter seeds for true dense peaks.
+    if imaging_mode == IMAGING_GELBOX and bit_depth <= 8:
+        params["min_seed_dist"] = max(float(params["min_seed_dist"]), float(est["radius"]) * 1.35)
+        params["h_maxima"] = max(float(params["h_maxima"]), float(est["radius"]) * 0.18)
+    elif imaging_mode == IMAGING_GELBOX:
+        params["min_seed_dist"] = max(float(params["min_seed_dist"]), float(est["radius"]) * 0.95)
+        params["h_maxima"] = max(float(params["h_maxima"]), float(est["radius"]) * 0.12)
 
     stable, binary_u, morph, stab_map = stability_detect(gr, gl, wm, params=params)
 
@@ -118,7 +132,14 @@ def _process_tile(
     regions_out: list[dict] = []
     for s in stable:
         sx, sy = float(s["x"]), float(s["y"])
-        if s.get("needs_split"):
+        # Gel-box: also attempt split on concave mid-size blobs (irregular vs fused)
+        try_split = bool(s.get("needs_split"))
+        if imaging_mode == IMAGING_GELBOX and not try_split and int(bit_depth) > 8:
+            circ = float(s.get("circularity") or 1.0)
+            area = float(s.get("area") or 0)
+            if circ < 0.62 and area >= float(est["area"]) * 1.25:
+                try_split = True
+        if try_split:
             comp = extract_component_mask(binary_u, sx, sy, search_r=max(s["radius"] * 2.5, 8.0))
             if comp is None:
                 continue
@@ -146,28 +167,41 @@ def _process_tile(
         mask[wm == 0] = 0
         r["mask"] = mask
 
-    classified = classify_colonies(regions_out, hs)
-    for r, c in zip(regions_out, classified):
-        if "mask" in r:
-            c["mask"] = r["mask"]
-        c["stability"] = r.get("stability")
-        c["solidity"] = r.get("solidity")
+    if imaging_mode == IMAGING_GELBOX:
+        # No hue/sat signal — omit colonyType rather than guessing
+        classified = []
+        for r in regions_out:
+            entry = {k: v for k, v in r.items() if k != "mask"}
+            entry["colonyType"] = None
+            entry["mask"] = r["mask"]
+            classified.append(entry)
+    else:
+        classified = classify_colonies(regions_out, hs)
+        for r, c in zip(regions_out, classified):
+            if "mask" in r:
+                c["mask"] = r["mask"]
+            c["stability"] = r.get("stability")
+            c["solidity"] = r.get("solidity")
 
-    scored = score_and_threshold(classified, g, params={**params, "density_mode": density})
+    scored = score_and_threshold(
+        classified, g, params={**params, "density_mode": density, "imaging_mode": imaging_mode}
+    )
 
     colonies = []
     for c in scored:
-        colonies.append(
-            {
-                "x": float(c["x"] + x0),
-                "y": float(c["y"] + y0),
-                "radius": float(c["radius"]),
-                "area": float(c["area"]),
-                "circularity": c.get("circularity"),
-                "confidence": float(c.get("confidence") or 0),
-                "colonyType": c.get("colonyType") or "uncertain",
-            }
-        )
+        col = {
+            "x": float(c["x"] + x0),
+            "y": float(c["y"] + y0),
+            "radius": float(c["radius"]),
+            "area": float(c["area"]),
+            "circularity": c.get("circularity"),
+            "confidence": float(c.get("confidence") or 0),
+        }
+        if c.get("colonyType") is not None:
+            col["colonyType"] = c["colonyType"]
+        else:
+            col["colonyType"] = None
+        colonies.append(col)
 
     return {
         "tile": tile,
@@ -179,7 +213,7 @@ def _process_tile(
     }
 
 
-def reconcile_colonies(colonies: list[dict]) -> list[dict]:
+def reconcile_colonies(colonies: list[dict], separation: float = 0.75) -> list[dict]:
     if not colonies:
         return []
     ordered = sorted(colonies, key=lambda c: -float(c.get("confidence") or 0))
@@ -189,7 +223,7 @@ def reconcile_colonies(colonies: list[dict]) -> list[dict]:
         ok = True
         for k in kept:
             kr = max(2.0, float(k.get("radius") or 4.0))
-            lim = 0.75 * (r + kr) / 2.0
+            lim = separation * (r + kr) / 2.0
             if (c["x"] - k["x"]) ** 2 + (c["y"] - k["y"]) ** 2 < lim * lim:
                 ok = False
                 break
@@ -207,6 +241,8 @@ def run_tiled_detection(
     glare: np.ndarray,
     work_mask: np.ndarray,
     max_workers: int = 4,
+    imaging_mode: str = IMAGING_IPHONE,
+    bit_depth: int = 8,
 ) -> dict:
     raw_global = estimate_colony_scale(gray_raw, work_mask, glare)
     global_est = resolve_scale_estimate(raw_global, candidates=[], shape=gray_raw.shape[:2])
@@ -222,7 +258,18 @@ def run_tiled_detection(
 
     coarse_results = [
         _process_tile(
-            t, gray, gray_raw, hsv, glare, work_mask, global_est, [], global_density, global_fill
+            t,
+            gray,
+            gray_raw,
+            hsv,
+            glare,
+            work_mask,
+            global_est,
+            [],
+            global_density,
+            global_fill,
+            imaging_mode,
+            bit_depth,
         )
         for t in coarse_tiles
     ]
@@ -249,6 +296,8 @@ def run_tiled_detection(
                 nearest_coarse_ests(t),
                 global_density,
                 global_fill,
+                imaging_mode,
+                bit_depth,
             ): t
             for t in fine_tiles
         }
@@ -274,7 +323,77 @@ def run_tiled_detection(
                 else:
                     dst[y0:y1, x0:x1] = cv2.bitwise_or(dst[y0:y1, x0:x1], src)
 
-    colonies = reconcile_colonies(all_cols)
+    # Dense-region re-pass + LoG safety net — only when plate is actually crowded
+    # or first-pass coverage vs binary suggests many missed seeds.
+    dense_debug = None
+    first_pass = reconcile_colonies(
+        all_cols,
+        separation=(1.05 if (imaging_mode == IMAGING_GELBOX and bit_depth <= 8) else (0.85 if imaging_mode == IMAGING_GELBOX else 0.75)),
+    )
+    est_r = float(global_est.get("radius") or 6.0)
+    est_a = max(float(global_est.get("area") or 1.0), 1.0)
+    binary_area = float(np.count_nonzero(binary))
+    expected_from_binary = binary_area / (est_a * 1.15) if est_a > 0 else 0.0
+    coverage_ratio = (len(first_pass) / expected_from_binary) if expected_from_binary > 20 else 1.0
+    # Dense re-pass is gel-box only (resolution/seed prompt). Never run the aggressive
+    # ROI upscale+LoG path on iPhone photos — it over-counts textured media.
+    need_repass = (
+        imaging_mode == IMAGING_GELBOX
+        and coverage_ratio < 0.70
+        and (global_density == "dense" or expected_from_binary >= 900)
+    )
+    if need_repass:
+        rep = dense_region_repass(
+            gray,
+            gray_raw,
+            work_mask,
+            glare,
+            binary,
+            first_pass,
+            global_est,
+            imaging_mode,
+            upscale_factor=2.0 if imaging_mode == IMAGING_GELBOX else 1.0,
+            use_deconv=imaging_mode == IMAGING_GELBOX,
+            bit_depth=bit_depth,
+        )
+        dense_debug = rep.get("debug")
+        recovered = list(rep.get("colonies") or [])
+        # Prefer under-count on 8-bit gel-box PNG: when first pass is already close
+        # to the binary expectation, cap re-pass adds. When relative shortfall is
+        # large (true dense undercount), keep all recovered and let NMS dedupe —
+        # pre-truncating by stability preferentially keeps duplicates near pass-1.
+        if recovered and bit_depth <= 8:
+            n0 = float(len(first_pass))
+            shortfall = max(0.0, expected_from_binary - n0)
+            area_per_det = binary_area / max(n0, 1.0)
+            miss_factor = area_per_det / max(est_a, 1.0)
+            rel_short = shortfall / max(n0, 1.0)
+            if not (rel_short >= 0.65 or miss_factor >= 2.05):
+                budget = min(int(shortfall * 0.28), max(0, int(n0 * 0.12)))
+                if len(recovered) > budget:
+                    # Prefer candidates farthest from existing seeds (true gaps)
+                    def _gap_score(c: dict) -> float:
+                        cx, cy = float(c["x"]), float(c["y"])
+                        best = 1e9
+                        for p in first_pass:
+                            d = (cx - float(p["x"])) ** 2 + (cy - float(p["y"])) ** 2
+                            if d < best:
+                                best = d
+                        return best
+
+                    recovered = sorted(recovered, key=_gap_score, reverse=True)[:budget]
+        all_cols = first_pass + recovered
+    else:
+        all_cols = first_pass
+
+    # Gel-box: slightly stronger NMS — intensity peaks can sit closer than true colonies
+    if imaging_mode == IMAGING_GELBOX and bit_depth <= 8:
+        sep = 1.05
+    elif imaging_mode == IMAGING_GELBOX:
+        sep = 0.85
+    else:
+        sep = 0.75
+    colonies = reconcile_colonies(all_cols, separation=sep)
 
     return {
         "colonies": colonies,
@@ -282,7 +401,9 @@ def run_tiled_detection(
         "morph": morph,
         "stability_map": stab,
         "rough_scale": global_est,
-        "rough_params": scale_params(global_est),
+        "rough_params": {**scale_params(global_est), "imaging_mode": imaging_mode},
         "density_mode": global_density,
         "tile_count": len(coarse_tiles) + len(fine_tiles),
+        "imaging_mode": imaging_mode,
+        "dense_debug": dense_debug,
     }

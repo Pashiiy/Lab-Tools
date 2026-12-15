@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useColonyCounter } from './hooks/useColonyCounter';
 import Sidebar from './components/Sidebar';
 import Workspace from './components/Workspace';
@@ -66,6 +66,7 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
     removeDot,
     moveDot,
     applyAutoColonies,
+    getAnalysisPayload,
     clearAll,
     findDotAt,
     undo,
@@ -117,11 +118,17 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
   const maskKey = activePlateId || 'default';
   const currentMask = masksByPlate[maskKey] || null;
   const maskReady = isMaskComplete(currentMask);
+  const currentMaskRef = useRef(currentMask);
+  currentMaskRef.current = currentMask;
 
   const setCurrentMask = useCallback(
     (next) => {
-      setMasksByPlate((prev) => ({ ...prev, [maskKey]: next }));
+      setMasksByPlate((prev) => {
+        const value = typeof next === 'function' ? next(prev[maskKey] || null) : next;
+        return { ...prev, [maskKey]: value };
+      });
       setAutoCountDone(false);
+      setAutoCountError(null);
     },
     [maskKey]
   );
@@ -169,9 +176,24 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
     setAutoCountBusy(true);
     setAutoCountError(null);
     try {
-      const result = await requestAutoCount(image.src, currentMask, image.name || 'plate.png');
-      applyAutoColonies(result.colonies || []);
-      setAutoCountByType(result.countByType || null);
+      const analysis = getAnalysisPayload?.() || null;
+      const maskToUse = currentMaskRef.current;
+      if (!isMaskComplete(maskToUse)) {
+        setAutoCountError('Draw a Mask Area before running Auto Count.');
+        setInteractionMode('mask-ellipse');
+        return;
+      }
+      const result = await requestAutoCount(image.src, maskToUse, image.name || 'plate.png', {
+        analysisBase64: analysis?.analysisBase64 || null,
+        naturalWidth: image.naturalWidth,
+        naturalHeight: image.naturalHeight,
+        displayWidth: image.displayWidth,
+        displayHeight: image.displayHeight,
+      });
+      applyAutoColonies(result.colonies || [], { imagingMode: result.imagingMode });
+      setAutoCountByType(
+        result.imagingMode === 'gelbox_grayscale' ? null : result.countByType || null
+      );
       setAutoCountDone(true);
       setInteractionMode('mark');
     } catch (err) {
@@ -180,7 +202,7 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
     } finally {
       setAutoCountBusy(false);
     }
-  }, [image, autoCountBusy, dots.length, applyAutoColonies, maskReady, currentMask]);
+  }, [image, autoCountBusy, dots.length, applyAutoColonies, maskReady, getAnalysisPayload]);
 
   const handleShowStages = useCallback(async () => {
     if (!image?.src || !maskReady || debugBusy) return;
@@ -192,15 +214,28 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
     setAutoCountError(null);
     try {
       // Same pipeline run returns colonies + stages (not a separate mismatch-prone re-count).
-      const result = await requestAutoCount(image.src, currentMask, image.name || 'plate.png', {
+      const analysis = getAnalysisPayload?.() || null;
+      const maskToUse = currentMaskRef.current;
+      if (!isMaskComplete(maskToUse)) {
+        setAutoCountError('Draw a Mask Area before running Auto Count.');
+        return;
+      }
+      const result = await requestAutoCount(image.src, maskToUse, image.name || 'plate.png', {
         debug: true,
+        analysisBase64: analysis?.analysisBase64 || null,
+        naturalWidth: image.naturalWidth,
+        naturalHeight: image.naturalHeight,
+        displayWidth: image.displayWidth,
+        displayHeight: image.displayHeight,
       });
       if (!result.stages?.length) {
         setAutoCountError('Debug run returned no stages.');
         return;
       }
-      applyAutoColonies(result.colonies || []);
-      setAutoCountByType(result.countByType || null);
+      applyAutoColonies(result.colonies || [], { imagingMode: result.imagingMode });
+      setAutoCountByType(
+        result.imagingMode === 'gelbox_grayscale' ? null : result.countByType || null
+      );
       setAutoCountDone(true);
       setDebugStages(result.stages);
       setInteractionMode('mark');
@@ -209,13 +244,14 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
     } finally {
       setDebugBusy(false);
     }
-  }, [image, maskReady, debugBusy, currentMask, applyAutoColonies]);
+  }, [image, maskReady, debugBusy, applyAutoColonies, getAnalysisPayload]);
 
   const handleSuggestDish = useCallback(async () => {
     if (!image?.src || suggestBusy) return;
     setSuggestBusy(true);
     setAutoCountError(null);
     try {
+      // Always detect on the display preview so the ellipse matches the canvas.
       const suggestion = await requestSuggestDish(image.src, image.name || 'plate.png');
       if (!suggestion) {
         setAutoCountError('Could not detect a dish edge — draw an ellipse or polygon manually.');
@@ -224,6 +260,7 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
       setCurrentMask(suggestion);
       setDraftPolygon([]);
       setInteractionMode('mark');
+      setAutoCountError(null);
     } catch (err) {
       setAutoCountError(err?.message || 'Dish detection failed');
     } finally {
@@ -374,7 +411,7 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
           className="lt-btn"
           onClick={handleSuggestDish}
           disabled={!image || suggestBusy || !isAutoCountAvailable()}
-          title="Suggest a circular dish mask (you can adjust after)"
+          title="Suggest a circular dish mask — then drag handles to scale"
         >
           {suggestBusy ? 'Detecting…' : 'Detect Dish'}
         </button>
@@ -464,8 +501,14 @@ export default function ColonyCounterApp({ instanceId, isActive, initialState = 
       {interactionMode.startsWith('mask') && (
         <div className="cc-mask-hint" role="status">
           {interactionMode === 'mask-ellipse'
-            ? 'Drag on the plate to draw an ellipse mask. Auto Count stays disabled until a mask exists.'
+            ? 'Drag on the plate to draw an ellipse, or drag the blue handles to resize an existing mask. Yellow center moves it.'
             : 'Click to place polygon vertices. Click near the first point or press Enter to close.'}
+        </div>
+      )}
+
+      {interactionMode === 'mark' && currentMask?.type === 'ellipse' && (
+        <div className="cc-mask-hint" role="status">
+          Dish mask: drag blue handles to scale/resize, yellow center to move. Scroll over the rim to scale.
         </div>
       )}
 

@@ -1,6 +1,6 @@
 # Benchy
 
-Scientific Image Analysis & Research Workspace for the Bloom Lab — endpoint scoring, colony CFU, Fiji-parity gel quantification, and QuantStudio qPCR — as an Electron desktop app and a Vercel-hosted web/PWA.
+Scientific Image Analysis & Research Workspace for the Bloom Lab — endpoint scoring, colony CFU, Fiji-parity gel quantification, QuantStudio qPCR, and DNA sequence alignment / rearrangement analysis — as an Electron desktop app and a Vercel-hosted web/PWA.
 
 ## Quick start
 
@@ -8,7 +8,7 @@ Scientific Image Analysis & Research Workspace for the Bloom Lab — endpoint sc
 npm install
 npm run dev            # web (Vite)
 npm run electron:dev   # desktop
-npm test               # gel + persistence tests
+npm test               # gel + persistence + colony + sequence-alignment
 ```
 
 Requirements: Node `>=22.9.0`, npm `>=11`.
@@ -25,6 +25,8 @@ Requirements: Node `>=22.9.0`, npm `>=11`.
 | [docs/roadmap.md](docs/roadmap.md) | Priorities and planned work |
 | [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) | UI tokens and components |
 | [docs/PERSISTENCE.md](docs/PERSISTENCE.md) | `.benchy` and autosave |
+| [docs/sequence-alignment-audit.md](docs/sequence-alignment-audit.md) | Sequence Alignment architecture audit |
+| [docs/sequence-alignment-progress.md](docs/sequence-alignment-progress.md) | Sequence Alignment phase status |
 
 ## Active tools
 
@@ -32,6 +34,8 @@ Requirements: Node `>=22.9.0`, npm `>=11`.
 - **Gel Analysis** — `src/apps/gel-quantification/`
 - **Endpoint Analysis** — `src/apps/endpoint-analysis/`
 - **Colony Counter** — `src/apps/colony-counter/`
+- **Sequence Alignment** — `src/apps/sequence-alignment/` (tool id `sequence-alignment`)
+- **Figure Studio** — `src/apps/figure-studio/`
 
 ## Important
 

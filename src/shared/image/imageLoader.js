@@ -5,14 +5,29 @@ const MAX_DISPLAY_DIMENSION = 2000;
 function isTiffBuffer(bytes) {
   return (
     (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a) ||
-    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a) ||
+    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2b) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2b)
   );
+}
+
+function bufferToBase64(buffer) {
+  const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : new Uint8Array(buffer.buffer || buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 /**
  * Universal image loader. Accepts a File object.
  * Detects TIFF by magic bytes (not just extension). Decodes TIFF via UTIF;
  * other formats via createImageBitmap with a FileReader fallback.
+ *
+ * For TIFF: returns analysisBase64 (original file bytes) so Auto Count can
+ * process full 16-bit depth on the backend. displaySrc is UTIF's 8-bit preview.
  *
  * @returns {Promise<{
  *   name: string,
@@ -22,6 +37,9 @@ function isTiffBuffer(bytes) {
  *   naturalHeight: number,
  *   displayWidth: number,
  *   displayHeight: number,
+ *   analysisBase64?: string,
+ *   analysisMime?: string,
+ *   imagingModeHint?: 'iphone_color'|'gelbox_grayscale',
  * }>}
  */
 export async function loadImageUniversal(file) {
@@ -44,6 +62,13 @@ export async function loadImageUniversal(file) {
   }
 }
 
+function samplesPerPixel(page) {
+  const t = page.t277;
+  if (typeof t === 'number') return t;
+  if (Array.isArray(t)) return t[0] || 1;
+  return 1;
+}
+
 function decodeTiff(buffer, name) {
   const ifds = UTIF.decode(buffer);
   if (!ifds || ifds.length === 0) {
@@ -64,7 +89,12 @@ function decodeTiff(buffer, name) {
   imageData.data.set(rgba);
   ctx.putImageData(imageData, 0, 0);
 
-  return finalize(canvas, name);
+  const result = finalize(canvas, name);
+  // Keep original TIFF bytes for backend 16-bit analysis (preview stays UTIF→RGBA8)
+  result.analysisBase64 = bufferToBase64(buffer);
+  result.analysisMime = 'image/tiff';
+  result.imagingModeHint = samplesPerPixel(page) === 1 ? 'gelbox_grayscale' : 'iphone_color';
+  return result;
 }
 
 async function decodeStandardImage(file) {

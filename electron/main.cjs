@@ -8,6 +8,7 @@ const {
   suggestDish,
   saveGroundTruthFixture,
 } = require('./colonyCounterService.cjs');
+const { createSequenceAlignmentMafftService } = require('./sequenceAlignmentMafftService.cjs');
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
@@ -29,6 +30,10 @@ function readStore() {
   }
   return storeCache;
 }
+
+const sequenceAlignmentMafft = createSequenceAlignmentMafftService({
+  readStore,
+});
 
 let writeTimer = null;
 function scheduleWrite() {
@@ -185,6 +190,46 @@ ipcMain.handle('colony:save-ground-truth', async (_event, payload = {}) => {
   try {
     const result = saveGroundTruthFixture(payload);
     return { success: true, result };
+  } catch (err) {
+    return { success: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('sequenceAlignment:mafftVersion', async () => {
+  try {
+    return await sequenceAlignmentMafft.getMafftVersion();
+  } catch (err) {
+    return {
+      available: false,
+      version: null,
+      binary: null,
+      reason: err.message || String(err),
+    };
+  }
+});
+
+ipcMain.handle('sequenceAlignment:mafftAlign', async (_event, payload = {}) => {
+  try {
+    return await sequenceAlignmentMafft.runMafftAlign(payload);
+  } catch (err) {
+    return { success: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('sequenceAlignment:mafftSetBinaryPath', async (_event, { binaryPath } = {}) => {
+  try {
+    return sequenceAlignmentMafft.setMafftBinaryPath(binaryPath, (key, value) => {
+      readStore()[key] = value;
+      scheduleWrite();
+    });
+  } catch (err) {
+    return { success: false, error: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('sequenceAlignment:mafftCancel', async () => {
+  try {
+    return sequenceAlignmentMafft.cancelActiveMafftAlign();
   } catch (err) {
     return { success: false, error: err.message || String(err) };
   }

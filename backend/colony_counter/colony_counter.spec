@@ -50,6 +50,7 @@ for pkg in (
     "pydantic",
     "numpy",
     "PIL",
+    "tifffile",
 ):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)

@@ -1,0 +1,1 @@
+export { findReciprocalCompatiblePairs } from './reciprocalProducts.js';

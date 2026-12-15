@@ -45,6 +45,13 @@ export const TOOL_MANIFEST = {
     accent: 'var(--lt-brand-blue)',
     Icon: 'figure',
   },
+  'sequence-alignment': {
+    category: 'analysis',
+    tags: ['dna', 'alignment', 'sanger', 'rearrangement'],
+    hint: 'Reference pairwise alignment · deletions & indels · QC and breakpoint summaries',
+    accent: 'var(--lt-brand-blue)',
+    Icon: 'sequence',
+  },
 };
 
 export function getManifest(toolId) {

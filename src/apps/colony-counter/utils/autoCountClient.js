@@ -11,11 +11,55 @@ export function isAutoCountAvailable() {
 }
 
 /**
- * @param {string} dataUrlOrSrc
- * @param {object} maskSpec required { type: 'ellipse'|'polygon', ... }
- * @param {string} [filename]
+ * Scale a mask from display coordinates to analysis (natural) coordinates.
  */
-export async function requestAutoCount(dataUrlOrSrc, maskSpec, filename = 'plate.png', { debug = false } = {}) {
+export function scaleMaskSpec(mask, scaleX, scaleY) {
+  if (!mask?.type) return mask;
+  if (mask.type === 'ellipse') {
+    return {
+      ...mask,
+      cx: Number(mask.cx) * scaleX,
+      cy: Number(mask.cy) * scaleY,
+      rx: Number(mask.rx) * scaleX,
+      ry: Number(mask.ry) * scaleY,
+    };
+  }
+  if (mask.type === 'polygon') {
+    return {
+      ...mask,
+      points: (mask.points || []).map((p) => ({
+        x: Number(p.x) * scaleX,
+        y: Number(p.y) * scaleY,
+      })),
+    };
+  }
+  return mask;
+}
+
+/**
+ * Map colony coordinates from analysis space back to display space.
+ */
+export function scaleColoniesToDisplay(colonies, scaleX, scaleY) {
+  if (!Array.isArray(colonies)) return [];
+  const invX = scaleX !== 0 ? 1 / scaleX : 1;
+  const invY = scaleY !== 0 ? 1 / scaleY : 1;
+  const invR = (invX + invY) / 2;
+  return colonies.map((c) => ({
+    ...c,
+    x: Number(c.x) * invX,
+    y: Number(c.y) * invY,
+    radius: Number(c.radius) * invR,
+    area: c.area != null ? Number(c.area) * invX * invY : c.area,
+  }));
+}
+
+/**
+ * @param {string} dataUrlOrSrc display image (JPEG/PNG data URL)
+ * @param {object} maskSpec required { type: 'ellipse'|'polygon', ... } in display coords
+ * @param {string} [filename]
+ * @param {{ debug?: boolean, analysisBase64?: string, naturalWidth?: number, naturalHeight?: number, displayWidth?: number, displayHeight?: number }} [opts]
+ */
+export async function requestAutoCount(dataUrlOrSrc, maskSpec, filename = 'plate.png', opts = {}) {
   if (!isAutoCountAvailable()) {
     throw new Error('Auto Count is available in the Benchy desktop app only.');
   }
@@ -23,25 +67,63 @@ export async function requestAutoCount(dataUrlOrSrc, maskSpec, filename = 'plate
     throw new Error('Draw a Mask Area before running Auto Count.');
   }
 
-  const base64 = await imageSrcToBase64(dataUrlOrSrc);
+  const {
+    debug = false,
+    analysisBase64 = null,
+    naturalWidth = null,
+    naturalHeight = null,
+    displayWidth = null,
+    displayHeight = null,
+  } = opts;
+
+  // Only scale when the analysis image is full-res (TIFF bytes). The UI mask is
+  // always in display-canvas coordinates. Never scale when sending the display JPEG.
+  const useFullRes = Boolean(analysisBase64);
+  const dw = displayWidth || naturalWidth;
+  const dh = displayHeight || naturalHeight;
+  const nw = naturalWidth || dw;
+  const nh = naturalHeight || dh;
+  const scaleX = useFullRes && dw && nw ? nw / dw : 1;
+  const scaleY = useFullRes && dh && nh ? nh / dh : 1;
+  const needsScale = useFullRes && (Math.abs(scaleX - 1) > 1e-6 || Math.abs(scaleY - 1) > 1e-6);
+
+  const maskForApi = needsScale ? scaleMaskSpec(maskSpec, scaleX, scaleY) : maskSpec;
+  const base64 = analysisBase64 || (await imageSrcToBase64(dataUrlOrSrc));
+  const sendName =
+    analysisBase64 && /\.tiff?$/i.test(filename)
+      ? filename
+      : analysisBase64
+        ? filename.replace(/\.[^.]+$/, '') + '.tif'
+        : filename;
+
   const res = await window.electronAPI.colonyCounter.countColonies(
     base64,
-    filename,
-    maskSpec,
+    sendName,
+    maskForApi,
     Boolean(debug)
   );
   if (!res?.success) {
     throw new Error(res?.error || 'Auto Count failed');
   }
-  return res.result;
+  const result = res.result;
+  if (needsScale && result?.colonies) {
+    result.colonies = scaleColoniesToDisplay(result.colonies, scaleX, scaleY);
+  }
+  return result;
 }
 
+/**
+ * Dish suggestion always runs on the display image so the ellipse is in the
+ * same coordinate space as the canvas / manual masks. Do not pass full-res TIFF
+ * here — that caused mismatched overlays and made later manual masks look ignored.
+ */
 export async function requestSuggestDish(dataUrlOrSrc, filename = 'plate.png') {
   if (!isAutoCountAvailable() || !window.electronAPI?.colonyCounter?.suggestDish) {
     throw new Error('Dish detection is available in the Benchy desktop app only.');
   }
+
   const base64 = await imageSrcToBase64(dataUrlOrSrc);
-  const res = await window.electronAPI.colonyCounter.suggestDish(base64, filename);
+  const res = await window.electronAPI.colonyCounter.suggestDish(base64, filename || 'plate.png');
   if (!res?.success) {
     throw new Error(res?.error || 'Dish detection failed');
   }

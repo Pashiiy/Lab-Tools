@@ -1,0 +1,13 @@
+{
+  "count": 3357,
+  "density": "dense",
+  "mask": {
+    "type": "ellipse",
+    "cx": 1044.6815953467906,
+    "cy": 776.8408180184474,
+    "rx": 425.60002644856775,
+    "ry": 425.60002644856775
+  },
+  "notes": "Manual count from Benchy Colony Counter",
+  "savedAt": "2026-07-16T14:23:55.311Z"
+}

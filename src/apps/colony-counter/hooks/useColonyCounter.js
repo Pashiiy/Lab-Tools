@@ -70,6 +70,8 @@ export function useColonyCounter(instanceId, isActive = true, initialState = nul
 
   const fullResCanvasRef = useRef(null);
   const originalSrcCacheRef = useRef({ canvas: null, dataUrl: null });
+  /** @type {React.MutableRefObject<Map<string, { analysisBase64: string, imagingModeHint?: string }>>} */
+  const analysisBytesByPlateRef = useRef(new Map());
   const platesRef = useRef(plates);
   const activePlateIdRef = useRef(activePlateId);
   const liveRef = useRef({});
@@ -364,30 +366,39 @@ export function useColonyCounter(instanceId, isActive = true, initialState = nul
 
   /** Replace active-plate dots with Auto Count results (one history entry). */
   const applyAutoColonies = useCallback(
-    (colonies) => {
+    (colonies, { imagingMode } = {}) => {
       const list = Array.isArray(colonies) ? colonies : [];
+      const gelbox = imagingMode === 'gelbox_grayscale';
       setCategories((prev) => ensureTypeCategories(prev));
       const cats = ensureTypeCategories(categories);
       const newDots = list.map((c) => {
         const r = Number(c.radius);
-        const colonyType = c.colonyType === 'contaminant' || c.colonyType === 'uncertain'
-          ? c.colonyType
-          : 'yeast';
-        const cat = categoryForColonyType(cats, colonyType) || activeCat;
+        let colonyType = null;
+        let cat = activeCat;
+        if (!gelbox && c.colonyType != null) {
+          colonyType =
+            c.colonyType === 'contaminant' || c.colonyType === 'uncertain'
+              ? c.colonyType
+              : 'yeast';
+          cat = categoryForColonyType(cats, colonyType) || activeCat;
+        } else if (!gelbox) {
+          colonyType = 'yeast';
+          cat = categoryForColonyType(cats, colonyType) || activeCat;
+        }
         if (!cat) return null;
         return {
           id: nextId++,
           x: Number(c.x),
           y: Number(c.y),
           radius: Number.isFinite(r) && r > 0 ? Math.max(3, Math.round(r)) : dotRadius,
-          color: cat.color,
+          color: gelbox ? cat.color : cat.color,
           categoryId: cat.id,
           area: c.area ?? null,
           confidence: c.confidence ?? null,
           circularity: c.circularity ?? null,
           source: 'auto',
           manuallyAdded: false,
-          colonyType,
+          colonyType: gelbox ? null : colonyType,
           manuallyEdited: false,
         };
       }).filter(Boolean);
@@ -582,6 +593,8 @@ export function useColonyCounter(instanceId, isActive = true, initialState = nul
         displayWidth: result.displayWidth,
         displayHeight: result.displayHeight,
         name: result.name,
+        analysisBase64: result.analysisBase64 || null,
+        imagingModeHint: result.imagingModeHint || null,
       },
       dots: [],
       clusters: [],
@@ -627,6 +640,14 @@ export function useColonyCounter(instanceId, isActive = true, initialState = nul
           );
           try {
             const { plate, canvas, file } = await createPlateFromFile(list[i]);
+            if (plate.image?.analysisBase64) {
+              analysisBytesByPlateRef.current.set(plate.id, {
+                analysisBase64: plate.image.analysisBase64,
+                imagingModeHint: plate.image.imagingModeHint || null,
+              });
+              // Drop heavy base64 from the plate record kept in React state / session
+              plate.image = { ...plate.image, analysisBase64: null };
+            }
             created.push({ plate, canvas });
             trackRecentFile(file, 'colony-counter').catch(() => {});
             await new Promise((r) => setTimeout(r, 0));
@@ -947,6 +968,12 @@ export function useColonyCounter(instanceId, isActive = true, initialState = nul
     return () => clearInstanceDirty(instanceId);
   }, [instanceId]);
 
+  const getAnalysisPayload = useCallback(() => {
+    const id = activePlateIdRef.current;
+    if (!id) return null;
+    return analysisBytesByPlateRef.current.get(id) || null;
+  }, []);
+
   const canUndo = historyIndex > 0;
   const canRedo = historyIndex < history.length - 1;
   const activePlateIndex = plates.findIndex((p) => p.id === activePlateId);
@@ -992,6 +1019,7 @@ export function useColonyCounter(instanceId, isActive = true, initialState = nul
     moveDot,
     applyAutoColonies,
     setDotColonyType,
+    getAnalysisPayload,
     clearAll,
     findDotAt,
     undo,

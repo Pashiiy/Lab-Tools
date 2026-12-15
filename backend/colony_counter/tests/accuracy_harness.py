@@ -5,8 +5,11 @@ Accuracy regression harness for colony Auto Count.
 Place ground-truth plates under:
   backend/colony_counter/tests/fixtures/
     <name>/
-      image.png|jpg
+      image.png|jpg|tif|tiff
       truth.json   # { "count": N, "mask": {...}, "density": "sparse|moderate|dense|mixed", "notes": "" }
+
+Gel-box plates: use 16-bit grayscale TIFF as image.tif with notes mentioning fused/irregular cases.
+Ideal set once available: fused-heavy, irregular-mutant, and combined fused+irregular.
 
 Run:
   cd backend/colony_counter
@@ -43,7 +46,17 @@ def load_fixture(folder: Path) -> dict | None:
         return None
     truth = json.loads(truth_path.read_text())
     img_path = None
-    for name in ("image.png", "image.jpg", "image.jpeg", "plate.png", "plate.jpg"):
+    for name in (
+        "image.png",
+        "image.jpg",
+        "image.jpeg",
+        "image.tif",
+        "image.tiff",
+        "plate.png",
+        "plate.jpg",
+        "plate.tif",
+        "plate.tiff",
+    ):
         p = folder / name
         if p.exists():
             img_path = p
@@ -54,6 +67,10 @@ def load_fixture(folder: Path) -> dict | None:
             break
         if img_path is None:
             for p in folder.glob("*.jpg"):
+                img_path = p
+                break
+        if img_path is None:
+            for p in list(folder.glob("*.tif")) + list(folder.glob("*.tiff")):
                 img_path = p
                 break
     if img_path is None:
@@ -98,6 +115,48 @@ def synthesize_demo_fixtures(out: Path) -> None:
     write_case("synthetic_moderate", "moderate", 180)
     write_case("synthetic_dense", "dense", 450)
     write_case("synthetic_mixed", "mixed", 120, fused=True)
+
+    # Synthetic 16-bit grayscale "gel box" smoke fixture (approximate count)
+    gb = out / "synthetic_gelbox_fused"
+    gb.mkdir(exist_ok=True)
+    size = 700
+    gray16 = np.full((size, size), 8000, dtype=np.uint16)
+    cx = cy = size // 2
+    R = size // 2 - 50
+    yy, xx = np.ogrid[:size, :size]
+    disk = (xx - cx) ** 2 + (yy - cy) ** 2 <= R**2
+    gray16[disk] = 12000
+    rng = np.random.default_rng(42)
+    for _ in range(80):
+        ang = rng.uniform(0, 2 * np.pi)
+        rad = R * np.sqrt(rng.uniform(0, 0.85))
+        x = int(cx + rad * np.cos(ang))
+        y = int(cy + rad * np.sin(ang))
+        cv2.circle(gray16, (x, y), 6, int(28000), -1)
+    # Two touching bright blobs (fused pair)
+    cv2.circle(gray16, (cx - 8, cy), 10, int(32000), -1)
+    cv2.circle(gray16, (cx + 8, cy), 10, int(32000), -1)
+    # Irregular elongated blob
+    cv2.ellipse(gray16, (cx, cy + 80), (18, 9), 35, 0, 360, int(30000), -1)
+    try:
+        import tifffile
+
+        tifffile.imwrite(str(gb / "image.tif"), gray16)
+    except ImportError:
+        cv2.imwrite(str(gb / "image.png"), (gray16 / 256).astype(np.uint8))
+    (gb / "truth.json").write_text(
+        json.dumps(
+            {
+                "count": 83,
+                "countIsApproximate": True,
+                "density": "moderate",
+                "imagingMode": "gelbox_grayscale",
+                "mask": {"type": "ellipse", "cx": cx, "cy": cy, "rx": R + 10, "ry": R + 10},
+                "notes": "Synthetic 16-bit gel-box fixture — replace with manually counted TIFF plates",
+            },
+            indent=2,
+        )
+    )
 
 
 def evaluate(fixture: dict) -> dict:

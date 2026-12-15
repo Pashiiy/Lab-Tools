@@ -65,3 +65,17 @@
 **Why:** Historical lint debt should not block packaging; lockfile drift does break installs.
 
 **Future:** Tighten lint gradually without blocking releases.
+
+## Sequence alignment compute architecture
+
+**Decision:** Pairwise global / semi-global / local DNA alignment runs in-process via a pure JavaScript Gotoh affine-gap engine (`src/apps/sequence-alignment/engine/`). MAFFT multiple-sequence alignment is an optional Electron-local executable/sidecar (same packaging class as Colony Counter), marked unavailable on the Vercel web build until a validated WASM or installed-binary path exists. Sequence data is never uploaded to third-party alignment servers by default.
+
+**Why:** Benchy must remain dual-target (Electron + static web) and local-first. A browser cannot reliably ship native MAFFT/Parasail. Gotoh pairwise covers the primary analytical path (independent read-to-reference alignments and variant calling). Silent substitution of ad-hoc alignment heuristics when MAFFT is missing would violate scientific accuracy requirements.
+
+**Tradeoffs:** MSA comparative views require Electron + MAFFT (or a future validated WASM port). Very large unrestricted DP may need cost guards / seed-and-extend for long plasmids (Phase 6+). Optional Biopython/Parasail cross-validation remains Electron-only.
+
+**Alternatives considered:** Always-on Python FastAPI alignment service — rejected for web parity and ops cost; WASM-only MAFFT — deferred until a maintained build is validated; remote Benchling-style API — rejected (privacy / local-first).
+
+**MAFFT packaging:** Benchy invokes a **user-installed** MAFFT binary in Electron only; it is **not** redistributed with the app (GPL). See `docs/sequence-alignment-mafft-integration.md`.
+
+**Audit:** `docs/sequence-alignment-audit.md`

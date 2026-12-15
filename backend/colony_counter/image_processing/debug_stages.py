@@ -21,10 +21,32 @@ def _downscale(img: np.ndarray, max_edge: int = DEBUG_MAX_EDGE) -> np.ndarray:
 
 
 def _to_bgr(img: np.ndarray) -> np.ndarray:
+    # Normalize high-bit / float gray for JPEG stage thumbnails (display-only)
     if img.ndim == 2:
+        if img.dtype != np.uint8:
+            g = img.astype(np.float64)
+            lo, hi = float(np.percentile(g, 0.5)), float(np.percentile(g, 99.5))
+            if hi <= lo:
+                lo, hi = float(g.min()), float(g.max())
+            if hi > lo:
+                g = (g - lo) / (hi - lo) * 255.0
+            else:
+                g = np.zeros_like(g)
+            img = np.clip(g, 0, 255).astype(np.uint8)
         return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     if img.shape[2] == 4:
         return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    if img.dtype != np.uint8:
+        # Rare float BGR — scale per channel for viz only
+        out = np.zeros_like(img, dtype=np.uint8)
+        for c in range(min(3, img.shape[2])):
+            ch = img[..., c].astype(np.float64)
+            lo, hi = float(np.percentile(ch, 0.5)), float(np.percentile(ch, 99.5))
+            if hi <= lo:
+                lo, hi = float(ch.min()), float(ch.max())
+            if hi > lo:
+                out[..., c] = np.clip((ch - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8)
+        return out
     return img
 
 

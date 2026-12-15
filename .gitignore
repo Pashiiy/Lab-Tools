@@ -40,3 +40,10 @@ backend/colony_counter/build/
 backend/colony_counter/*.spec.bak
 __pycache__/
 *.pyc
+
+# Sequence alignment validation (local-only)
+validation/sequence-alignment/.venv/
+validation/sequence-alignment/local-fixtures/
+**/.benchy-oracle/
+*.ab1
+!src/apps/sequence-alignment/__tests__/fixtures/minimal.ab1

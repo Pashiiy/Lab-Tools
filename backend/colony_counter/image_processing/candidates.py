@@ -12,6 +12,9 @@ import numpy as np
 from skimage.feature import blob_log, peak_local_max
 from skimage.morphology import h_maxima
 
+from .gelbox_split import intensity_profile_dip, verified_split_centers
+from .preprocessing import IMAGING_GELBOX
+
 
 def split_merged_region(
     binary_component: np.ndarray,
@@ -26,6 +29,12 @@ def split_merged_region(
     """
     p = params or {}
     density = p.get("density_mode") or "moderate"
+    imaging_mode = p.get("imaging_mode") or "iphone_color"
+    gelbox = imaging_mode == IMAGING_GELBOX
+    bit_depth = int(p.get("bit_depth") or 8)
+    # Intensity-topology split needs clean brightness domes — 8-bit PNG exports
+    # oversplit; keep that path for true 16-bit TIFF only.
+    gelbox_topology = gelbox and bit_depth > 8
     est_area = float(p.get("estimated_area") or 50.0)
     est_r = max(2.0, float(np.sqrt(est_area / np.pi)))
     min_dist = max(1.5, float(p.get("min_seed_dist") or est_r * (0.7 if density == "dense" else 0.85)))
@@ -55,6 +64,32 @@ def split_merged_region(
     cy0 = float(m["m01"] / m["m00"])
     (_, _), r0 = cv2.minEnclosingCircle(cnt)
 
+    # Gel-box: concave irregular singles vs fused — intensity seam decides, not outline alone
+    if gelbox_topology and expected < 2.4 and circ < 0.70:
+        conc = _concavity_points(cnt, est_r)
+        if conc and gray_raw is not None:
+            # Probe from centroid toward deepest concavity for a seam
+            seam_hits = 0
+            for cy_i, cx_i in conc[:4]:
+                check = intensity_profile_dip(
+                    gray_raw, (cx0, cy0), (float(cx_i), float(cy_i)), binary_component, dip_frac=0.20
+                )
+                if check["ok"]:
+                    seam_hits += 1
+            if seam_hits == 0 and solidity >= 0.72:
+                # Irregular single colony — keep as one
+                return [
+                    {
+                        "x": cx0,
+                        "y": cy0,
+                        "radius": float(r0),
+                        "area": area,
+                        "circularity": circ,
+                        "solidity": solidity,
+                        "split_votes": 2,
+                    }
+                ]
+
     if expected < 2.2 and circ >= 0.70 and solidity >= 0.82:
         return [
             {
@@ -69,6 +104,62 @@ def split_merged_region(
         ]
 
     ws = _watershed_seeds(binary_component, min_dist, h_val)
+
+    # Gel-box 16-bit: intensity-topology (height) + gradient + profile verification
+    if gelbox_topology and gray_raw is not None and (expected >= 1.6 or circ < 0.75):
+        centers, split_dbg = verified_split_centers(
+            binary_component, gray_raw, ws, min_dist, h_val, dip_frac=0.22
+        )
+        # LoG safety net when intensity topology under-splits a large merge
+        if len(centers) < max(2, int(np.floor(expected * 0.75))) and expected >= 2.2:
+            log = _log_peaks(gray_raw, binary_component, log_sigma * 0.8)
+            if len(log) > len(centers):
+                log_xy = [(float(x), float(y)) for y, x in log]
+                kept = []
+                for i, (mx, my) in enumerate(log_xy):
+                    ok = False
+                    for j, (ox, oy) in enumerate(log_xy):
+                        if i == j:
+                            continue
+                        if intensity_profile_dip(
+                            gray_raw, (mx, my), (ox, oy), binary_component, dip_frac=0.14
+                        )["ok"]:
+                            ok = True
+                            break
+                    if ok or expected >= 3.5:
+                        kept.append((mx, my))
+                if len(kept) >= 2:
+                    centers = kept
+                    split_dbg = {**(split_dbg or {}), "log_boost": True}
+        split_merged_region._last_debug = split_dbg  # type: ignore[attr-defined]
+        if len(centers) >= 2:
+            share = area / float(len(centers))
+            r_share = float(np.sqrt(share / np.pi))
+            return [
+                {
+                    "x": float(mx),
+                    "y": float(my),
+                    "radius": r_share,
+                    "area": float(share),
+                    "circularity": float(min(1.0, circ + 0.05)),
+                    "solidity": float(solidity),
+                    "split_votes": 3,
+                }
+                for mx, my in centers
+            ]
+        if len(centers) == 1:
+            return [
+                {
+                    "x": centers[0][0],
+                    "y": centers[0][1],
+                    "radius": float(r0),
+                    "area": area,
+                    "circularity": circ,
+                    "solidity": solidity,
+                    "split_votes": 2,
+                }
+            ]
+
     log = _log_peaks(gray_raw, binary_component, log_sigma)
     conc = _concavity_points(cnt, est_r)
 
@@ -78,7 +169,7 @@ def split_merged_region(
         + [("conc", float(y), float(x)) for y, x in conc]
     )
     if not tagged:
-        if expected < 2.5 and circ >= 0.62:
+        if expected < 2.5 and circ >= (0.55 if gelbox_topology else 0.62):
             return [
                 {
                     "x": cx0,
@@ -110,11 +201,11 @@ def split_merged_region(
         elif density == "dense" and ("ws" in sources or "log" in sources) and expected >= 2.0:
             # Dense plates: trust a solitary WS/LoG peak inside a known merge
             accepted_centers.append((mx, my, 1))
-        elif n_types == 1 and expected < 2.8 and circ >= 0.65:
+        elif n_types == 1 and expected < 2.8 and circ >= (0.55 if gelbox_topology else 0.65):
             accepted_centers.append((mx, my, 1))
 
     if not accepted_centers:
-        if expected < 2.0 and circ >= 0.68:
+        if expected < 2.0 and circ >= (0.55 if gelbox_topology else 0.68):
             return [
                 {
                     "x": cx0,
@@ -133,6 +224,38 @@ def split_merged_region(
     if len(accepted_centers) > max_k:
         accepted_centers = sorted(accepted_centers, key=lambda t: -t[2])[:max_k]
 
+    # Gel-box: verify each adjacent pair with intensity dip before accepting multi-split
+    if gelbox_topology and len(accepted_centers) >= 2 and gray_raw is not None:
+        verified: list[tuple[float, float, int]] = []
+        for i, (mx, my, votes) in enumerate(accepted_centers):
+            ok_any = votes >= 2
+            for j, (ox, oy, _) in enumerate(accepted_centers):
+                if i == j:
+                    continue
+                check = intensity_profile_dip(
+                    gray_raw, (mx, my), (ox, oy), binary_component, dip_frac=0.18
+                )
+                if check["ok"]:
+                    ok_any = True
+                    break
+            if ok_any:
+                verified.append((mx, my, votes))
+        if len(verified) >= 2:
+            accepted_centers = verified
+        elif circ >= 0.55 and solidity >= 0.72:
+            # Ambiguous — prefer single irregular colony (under-count)
+            return [
+                {
+                    "x": cx0,
+                    "y": cy0,
+                    "radius": float(r0),
+                    "area": area,
+                    "circularity": circ,
+                    "solidity": solidity,
+                    "split_votes": 1,
+                }
+            ]
+
     share = area / float(len(accepted_centers))
     r_share = float(np.sqrt(share / np.pi))
     out = []
@@ -149,6 +272,9 @@ def split_merged_region(
             }
         )
     return out
+
+
+split_merged_region._last_debug = None  # type: ignore[attr-defined]
 
 
 def extract_component_mask(binary: np.ndarray, x: float, y: float, search_r: float) -> np.ndarray | None:

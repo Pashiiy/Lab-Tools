@@ -31,7 +31,7 @@ def estimate_colony_scale(
     estimates must not be used directly.
     """
     glare = glare_mask if glare_mask is not None else np.zeros_like(work_mask)
-    src = gray_raw
+    src = gray_raw.astype(np.float32) if gray_raw.dtype != np.uint8 else gray_raw
 
     k0 = max(21, (min(src.shape) // 18) | 1)
     if k0 % 2 == 0:
@@ -41,7 +41,12 @@ def estimate_colony_scale(
     if vals.size == 0:
         return conservative_default_scale(src.shape[:2], n_samples=0)
 
-    thr = max(float(np.percentile(vals, 90.0)), float(np.median(vals) + 8.0), 6.0)
+    is_float = src.dtype != np.uint8 or float(np.nanmax(tophat)) <= 1.5
+    if is_float:
+        dyn = max(float(np.percentile(vals, 99) - np.percentile(vals, 1)), 1e-4)
+        thr = max(float(np.percentile(vals, 90.0)), float(np.median(vals) + 0.04 * dyn), 0.02 * dyn)
+    else:
+        thr = max(float(np.percentile(vals, 90.0)), float(np.median(vals) + 8.0), 6.0)
     binary = ((tophat >= thr) & (work_mask > 0) & (glare == 0)).astype(np.uint8) * 255
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
 
@@ -85,11 +90,14 @@ def estimate_colony_scale(
         if peri <= 0:
             continue
         circ = float(4.0 * np.pi * area / (peri * peri))
-        if circ < 0.78:
+        # Slightly looser for float/gel-style images where outlines are softer
+        circ_gate = 0.70 if is_float else 0.78
+        if circ < circ_gate:
             continue
         hull = cv2.convexHull(cnts[0])
         hull_a = float(cv2.contourArea(hull))
-        if hull_a <= 0 or area / hull_a < 0.88:
+        sol_gate = 0.82 if is_float else 0.88
+        if hull_a <= 0 or area / hull_a < sol_gate:
             continue
         radii.append(r_eq)
         clean_areas.append(area)

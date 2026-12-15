@@ -22,6 +22,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('colony:suggest-dish', { imageBase64, filename }),
     saveGroundTruth: (payload) => ipcRenderer.invoke('colony:save-ground-truth', payload),
   },
+  sequenceAlignment: {
+    mafftVersion: () => ipcRenderer.invoke('sequenceAlignment:mafftVersion'),
+    mafftAlign: (payload) => ipcRenderer.invoke('sequenceAlignment:mafftAlign', payload),
+    mafftSetBinaryPath: (binaryPath) =>
+      ipcRenderer.invoke('sequenceAlignment:mafftSetBinaryPath', { binaryPath }),
+    mafftCancelAlign: () => ipcRenderer.invoke('sequenceAlignment:mafftCancel'),
+  },
   onClosing: (callback) => {
     const handler = () => callback();
     ipcRenderer.on('app-closing', handler);

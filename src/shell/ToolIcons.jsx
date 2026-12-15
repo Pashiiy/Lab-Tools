@@ -45,6 +45,26 @@ export const TOOL_ICONS = {
       <circle cx="32" cy="17" r="1.5" fill="currentColor" />
     </svg>
   ),
+  sequence: () => (
+    <svg className={iconClass} viewBox="0 0 48 48" fill="none" aria-hidden>
+      <path
+        d="M10 14h20M10 22h26M10 30h18"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        opacity="0.4"
+      />
+      <path
+        d="M28 12c6 2 8 6 8 12s-2 10-8 12M32 14v20"
+        stroke="currentColor"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+      />
+      <circle cx="12" cy="14" r="2" fill="currentColor" />
+      <circle cx="12" cy="22" r="2" fill="currentColor" opacity="0.85" />
+      <circle cx="12" cy="30" r="2" fill="currentColor" opacity="0.7" />
+    </svg>
+  ),
 };
 
 export function ToolIcon({ name }) {

@@ -9,6 +9,9 @@ const MAX_SCALE = 8;
 const TAP_MAX_MS = 300;
 const TAP_MAX_PX = 10;
 const LONG_PRESS_MS = 500;
+/** Hit radius for ellipse resize/move handles (image pixels). */
+const MASK_HANDLE_HIT = 14;
+const MASK_HANDLE_DRAW = 6;
 
 function getPinchDistance(touches) {
   const dx = touches[0].clientX - touches[1].clientX;
@@ -18,10 +21,95 @@ function getPinchDistance(touches) {
 
 function strokeForDot(dot, isHovered) {
   if (isHovered) return 'rgba(255,255,255,0.9)';
+  // Gel-box / plain detections: no yeast/contaminant color coding
+  if (dot.colonyType == null) {
+    const auto = dot.source === 'auto' && !dot.manuallyAdded;
+    return auto ? 'rgba(180,220,255,0.75)' : 'rgba(255,255,255,0.6)';
+  }
   const meta = COLONY_TYPE_META[dot.colonyType];
   if (meta?.stroke) return meta.stroke;
   const auto = dot.source === 'auto' && !dot.manuallyAdded;
   return auto ? 'rgba(180,220,255,0.75)' : 'rgba(255,255,255,0.6)';
+}
+
+function ellipseHandles(mask) {
+  if (!mask || mask.type !== 'ellipse') return null;
+  const { cx, cy, rx, ry } = mask;
+  return {
+    center: { x: cx, y: cy, kind: 'move' },
+    e: { x: cx + rx, y: cy, kind: 'resize-e' },
+    w: { x: cx - rx, y: cy, kind: 'resize-w' },
+    n: { x: cx, y: cy - ry, kind: 'resize-n' },
+    s: { x: cx, y: cy + ry, kind: 'resize-s' },
+    ne: { x: cx + rx * 0.7071, y: cy - ry * 0.7071, kind: 'scale' },
+    nw: { x: cx - rx * 0.7071, y: cy - ry * 0.7071, kind: 'scale' },
+    se: { x: cx + rx * 0.7071, y: cy + ry * 0.7071, kind: 'scale' },
+    sw: { x: cx - rx * 0.7071, y: cy + ry * 0.7071, kind: 'scale' },
+  };
+}
+
+function hitEllipseHandle(coords, mask, hitPx = MASK_HANDLE_HIT) {
+  const handles = ellipseHandles(mask);
+  if (!handles || !coords) return null;
+  let best = null;
+  let bestD = hitPx * hitPx;
+  for (const h of Object.values(handles)) {
+    const d = (coords.x - h.x) ** 2 + (coords.y - h.y) ** 2;
+    if (d <= bestD) {
+      bestD = d;
+      best = h;
+    }
+  }
+  return best;
+}
+
+function nearEllipseRim(coords, mask, bandPx = 28) {
+  if (!coords || !mask || mask.type !== 'ellipse') return false;
+  const rx = Math.max(mask.rx, 1);
+  const ry = Math.max(mask.ry, 1);
+  const nx = (coords.x - mask.cx) / rx;
+  const ny = (coords.y - mask.cy) / ry;
+  const r = Math.sqrt(nx * nx + ny * ny);
+  // Distance from rim in approx image pixels
+  return Math.abs(r - 1) * Math.min(rx, ry) <= bandPx;
+}
+
+function applyEllipseEdit(startMask, kind, startCoords, coords) {
+  const cx = startMask.cx;
+  const cy = startMask.cy;
+  let rx = startMask.rx;
+  let ry = startMask.ry;
+
+  if (kind === 'move') {
+    return {
+      type: 'ellipse',
+      cx: cx + (coords.x - startCoords.x),
+      cy: cy + (coords.y - startCoords.y),
+      rx,
+      ry,
+    };
+  }
+
+  if (kind === 'scale') {
+    const startDist = Math.hypot(startCoords.x - cx, startCoords.y - cy) || 1;
+    const dist = Math.hypot(coords.x - cx, coords.y - cy);
+    const factor = Math.max(0.05, dist / startDist);
+    return {
+      type: 'ellipse',
+      cx,
+      cy,
+      rx: Math.max(8, startMask.rx * factor),
+      ry: Math.max(8, startMask.ry * factor),
+    };
+  }
+
+  if (kind === 'resize-e' || kind === 'resize-w') {
+    rx = Math.max(8, Math.abs(coords.x - cx));
+  } else if (kind === 'resize-n' || kind === 'resize-s') {
+    ry = Math.max(8, Math.abs(coords.y - cy));
+  }
+
+  return { type: 'ellipse', cx, cy, rx, ry };
 }
 
 /**
@@ -32,6 +120,7 @@ function strokeForDot(dot, isHovered) {
  *
  * Mask modes (`mask-ellipse` / `mask-polygon`) are additive — when mode is `mark`
  * (default), behavior matches the original manual counter.
+ * Ellipse masks show drag handles so Detect Dish / drawn ellipses can be scaled.
  */
 export default function CanvasView({
   image,
@@ -60,6 +149,10 @@ export default function CanvasView({
   const panPointerIdRef = useRef(null);
   const dragDotRef = useRef(null);
   const ellipseDragRef = useRef(null);
+  /** @type {React.MutableRefObject<null | { kind: string, pointerId: number, startMask: object, startCoords: {x:number,y:number} }>} */
+  const ellipseEditRef = useRef(null);
+  const maskRef = useRef(mask);
+  maskRef.current = mask;
 
   const touchStartRef = useRef(null);
   const longPressTimerRef = useRef(null);
@@ -156,13 +249,31 @@ export default function CanvasView({
       e.preventDefault();
       const container = containerRef.current;
       if (!container) return;
+
+      // Scroll over the dish-mask rim (or with Alt) scales the ellipse instead of zooming
+      const m = maskRef.current;
+      if (m?.type === 'ellipse' && onMaskChange) {
+        const coords = getImageCoords(e.clientX, e.clientY);
+        if (coords && (e.altKey || nearEllipseRim(coords, m))) {
+          const factor = e.deltaY < 0 ? 1.04 : 0.96;
+          onMaskChange({
+            type: 'ellipse',
+            cx: m.cx,
+            cy: m.cy,
+            rx: Math.max(8, m.rx * factor),
+            ry: Math.max(8, m.ry * factor),
+          });
+          return;
+        }
+      }
+
       const rect = container.getBoundingClientRect();
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
       const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
       zoomAt(zoomFactor, mouseX, mouseY);
     },
-    [zoomAt]
+    [zoomAt, getImageCoords, onMaskChange]
   );
 
   useEffect(() => {
@@ -259,6 +370,24 @@ export default function CanvasView({
     };
 
     if (mask) drawMaskShape(mask);
+    // Resize / move handles for ellipse masks (Detect Dish + drawn ellipses)
+    if (mask?.type === 'ellipse') {
+      const handles = ellipseHandles(mask);
+      ctx.save();
+      for (const h of Object.values(handles)) {
+        const isCenter = h.kind === 'move';
+        const r = isCenter ? MASK_HANDLE_DRAW + 1 : MASK_HANDLE_DRAW;
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = isCenter ? 'rgba(255, 220, 100, 0.95)' : 'rgba(120, 180, 255, 0.95)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(20, 40, 80, 0.85)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([]);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
     if (draftPolygon?.length) {
       drawMaskShape({ type: 'polygon', points: draftPolygon }, 'rgba(47, 111, 237, 0.08)');
     }
@@ -336,6 +465,27 @@ export default function CanvasView({
       const coords = getImageCoords(e.clientX, e.clientY);
       if (!coords) return;
       e.preventDefault();
+
+      // Prefer editing an existing ellipse (scale / move) over drawing a new one
+      const existing = maskRef.current;
+      if (existing?.type === 'ellipse') {
+        const handle = hitEllipseHandle(coords, existing);
+        if (handle) {
+          ellipseEditRef.current = {
+            kind: handle.kind,
+            pointerId: e.pointerId,
+            startMask: { ...existing },
+            startCoords: { x: coords.x, y: coords.y },
+          };
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+      }
+
       ellipseDragRef.current = { cx: coords.x, cy: coords.y, pointerId: e.pointerId };
       onMaskChange?.({ type: 'ellipse', cx: coords.x, cy: coords.y, rx: 1, ry: 1 });
       try {
@@ -344,6 +494,29 @@ export default function CanvasView({
         /* ignore */
       }
       return;
+    }
+
+    // In mark mode, still allow scaling/moving an ellipse via its handles
+    if (interactionMode === 'mark' && e.button === 0 && maskRef.current?.type === 'ellipse') {
+      const coords = getImageCoords(e.clientX, e.clientY);
+      if (coords) {
+        const handle = hitEllipseHandle(coords, maskRef.current);
+        if (handle) {
+          e.preventDefault();
+          ellipseEditRef.current = {
+            kind: handle.kind,
+            pointerId: e.pointerId,
+            startMask: { ...maskRef.current },
+            startCoords: { x: coords.x, y: coords.y },
+          };
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+      }
     }
 
     if (masking) return;
@@ -395,6 +568,14 @@ export default function CanvasView({
       return;
     }
 
+    if (ellipseEditRef.current && ellipseEditRef.current.pointerId === e.pointerId) {
+      const edit = ellipseEditRef.current;
+      const coords = getImageCoords(e.clientX, e.clientY);
+      if (!coords) return;
+      onMaskChange?.(applyEllipseEdit(edit.startMask, edit.kind, edit.startCoords, coords));
+      return;
+    }
+
     if (ellipseDragRef.current && ellipseDragRef.current.pointerId === e.pointerId) {
       const start = ellipseDragRef.current;
       const coords = getImageCoords(e.clientX, e.clientY);
@@ -435,6 +616,18 @@ export default function CanvasView({
   };
 
   const handlePointerUp = (e) => {
+    if (ellipseEditRef.current && ellipseEditRef.current.pointerId === e.pointerId) {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          /* ignore */
+        }
+      }
+      ellipseEditRef.current = null;
+      return;
+    }
+
     if (ellipseDragRef.current && ellipseDragRef.current.pointerId === e.pointerId) {
       if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
         try {
@@ -500,7 +693,7 @@ export default function CanvasView({
   };
 
   const handleClick = (e) => {
-    // Suppress click after pan or after dragging a marker
+    // Suppress click after pan, marker drag, or mask handle edit
     if (didPanRef.current) {
       didPanRef.current = false;
       return;
@@ -509,6 +702,7 @@ export default function CanvasView({
       didDragDotRef.current = false;
       return;
     }
+    if (ellipseEditRef.current) return;
     if (spaceDownRef.current || isPanningRef.current) return;
     if (e.button !== 0) return;
     const coords = getImageCoords(e.clientX, e.clientY);

@@ -1,0 +1,53 @@
+{
+  "toolId": "sequence-alignment",
+  "version": "1.0.0",
+  "title": "Sequence Alignment",
+  "purpose": "Compare sequencing reads to a reference, summarize changes (indels and substitutions), and explore parental-origin patterns for related alleles.",
+  "learningTime": "Set a reference in Setup, add reads, then compare to reference",
+  "capabilities": [
+    "FASTA, GenBank, and AB1 import",
+    "Plain-language Setup steps for reference and reads",
+    "Pairwise global / semi-global alignment with orientation detection",
+    "Changes, breakpoints, and Parents (marker-based origin) tabs",
+    "Breakpoint histograms and deletion map export"
+  ],
+  "demo": {
+    "type": "workflow",
+    "steps": [
+      "Step 1: paste or upload your reference DNA",
+      "Step 2: drop AB1 or FASTA reads",
+      "Step 3: choose alignment mode, then Compare to reference",
+      "Review Changes, Quality, and Parents tabs"
+    ]
+  },
+  "tour": [
+    {
+      "target": "[data-tour='sa-import']",
+      "title": "Reference",
+      "body": "Paste or upload the sequence you compare everything against on Setup step 1."
+    },
+    {
+      "target": "[data-tour='sa-run']",
+      "title": "Compare",
+      "body": "After adding reads, choose how to compare (semi-global is best for AB1), then run Compare to reference."
+    }
+  ],
+  "steps": [
+    {
+      "title": "Reference",
+      "body": "Step 1 sets the reference — paste FASTA, upload FASTA/GenBank, or pick an imported sample."
+    },
+    {
+      "title": "Reads",
+      "body": "Step 2 imports AB1 or FASTA samples. AB1 chromatograms are read in-browser."
+    },
+    {
+      "title": "Parents",
+      "body": "On the Parents tab, set Parent A and B, find tell-tale differences, then infer which segments of each read match each parent (similarity only, not PX)."
+    },
+    {
+      "title": "Export",
+      "body": "Use the action bar or Figures tab to export variant CSV, reference FASTA, or analysis ZIP."
+    }
+  ]
+}

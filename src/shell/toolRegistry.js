@@ -3,6 +3,7 @@ import ColonyCounterApp from '../apps/colony-counter/ColonyCounterApp';
 import GelQuantificationApp from '../apps/gel-quantification/GelQuantificationApp';
 import QPCRInsightApp from '../apps/qpcr-insight/QPCRInsightApp';
 import FigureStudioApp from '../apps/figure-studio/FigureStudioApp';
+import SequenceAlignmentApp from '../apps/sequence-alignment/SequenceAlignmentApp';
 
 export const TOOLS = {
   'endpoint-analysis': {
@@ -34,6 +35,12 @@ export const TOOLS = {
     name: 'Figure Studio',
     description: 'Publication-quality figures from finalized datasets — tables, plots, multi-panel layouts, and export.',
     component: FigureStudioApp,
+  },
+  'sequence-alignment': {
+    id: 'sequence-alignment',
+    name: 'Sequence Alignment',
+    description: 'Pairwise reference alignment, variant calling, and rearrangement analysis for Sanger and FASTA reads.',
+    component: SequenceAlignmentApp,
   },
 };
 

@@ -44,6 +44,8 @@ def stability_detect(
     # (e.g. img_5573 at ~15% fill) stays closer to sparse to reject dust.
     # Post-split confidence still enforces roundness on individuals.
     density_mode = p.get("density_mode") or "moderate"
+    imaging_mode = p.get("imaging_mode") or "iphone_color"
+    gelbox = imaging_mode == "gelbox_grayscale"
     fill_ratio = float(p.get("fill_ratio") if p.get("fill_ratio") is not None else 0.25)
     moderate_recall = density_mode == "moderate" and fill_ratio >= 0.17
     if density_mode == "sparse":
@@ -64,42 +66,71 @@ def stability_detect(
         min_circ = 0.58
         min_solidity = 0.78
 
+    # Gel-box / mutant colonies: circularity is one signal, not a hard floor.
+    # 8-bit gel-box previews: keep phone-like hard gates (float/soft path over-counts).
+    # True 16-bit TIFF may loosen shape slightly for irregular mutants.
+    bit_depth = int(p.get("bit_depth") or 8)
+    if gelbox and bit_depth > 8:
+        if density_mode == "dense":
+            min_circ = min(min_circ, 0.38)
+            min_solidity = min(min_solidity, 0.62)
+            min_stability = min(min_stability, 0.32)
+        elif density_mode == "moderate":
+            min_circ = min(min_circ, 0.48)
+            min_solidity = min(min_solidity, 0.70)
+            min_stability = min(min_stability, 0.40)
+        else:
+            min_circ = min(min_circ, 0.55)
+            min_solidity = min(min_solidity, 0.78)
+            min_stability = min(min_stability, 0.48)
+
     src = gray_raw
+    # OpenCV tophat: float32 [0,1] works; uint8 path unchanged
+    src_f = src.astype(np.float32) if src.dtype != np.uint8 else src
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tophat_k, tophat_k))
-    tophat = cv2.morphologyEx(src, cv2.MORPH_TOPHAT, kernel)
+    tophat = cv2.morphologyEx(src_f, cv2.MORPH_TOPHAT, kernel)
     valid = (work_mask > 0) & (glare_mask == 0)
     vals = tophat[valid]
     if vals.size == 0:
-        z = np.zeros_like(src, dtype=np.uint8)
+        z = np.zeros(src.shape[:2], dtype=np.uint8)
         return [], z, z, z
 
+    is_float = src.dtype != np.uint8 or float(np.nanmax(tophat)) <= 1.5
     base = float(np.percentile(vals, 90.0))
-    base = max(base, float(np.median(vals) + 8.0), 6.0)
+    if is_float:
+        dyn = max(float(np.percentile(vals, 99) - np.percentile(vals, 1)), 1e-4)
+        base = max(base, float(np.median(vals) + 0.04 * dyn), 0.02 * dyn)
+        sweep = [dyn * f for f in (-0.40, -0.28, -0.18, -0.09, 0.0, 0.09, 0.18, 0.28, 0.40, 0.55)]
+        thr_floor = 0.015 * dyn
+    else:
+        base = max(base, float(np.median(vals) + 8.0), 6.0)
+        sweep = [float(o) for o in _SWEEP_OFFSETS]
+        thr_floor = 4.0
 
     k_m = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (morph_k, morph_k))
-    n_levels = len(_SWEEP_OFFSETS)
+    n_levels = len(sweep)
     # Accumulator: for each level a binary of "colony-like" pixels
-    like_count = np.zeros(src.shape, dtype=np.float32)
-    binary_union = np.zeros(src.shape, dtype=np.uint8)
+    like_count = np.zeros(src.shape[:2], dtype=np.float32)
+    binary_union = np.zeros(src.shape[:2], dtype=np.uint8)
     morph_mid = None
 
     # Track trajectories by quantized center across levels
     # key -> {hits, best_shape, sums}
     tracks: dict[tuple[int, int], dict] = {}
 
-    for li, off in enumerate(_SWEEP_OFFSETS):
-        thr = max(4.0, base + float(off))
+    for li, off in enumerate(sweep):
+        thr = max(thr_floor, base + float(off))
         binary = ((tophat >= thr) & valid).astype(np.uint8) * 255
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, k_m, iterations=1)
         binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, k_m, iterations=1)
         binary[work_mask == 0] = 0
         binary[glare_mask > 0] = 0
 
-        if off == 0:
+        if (is_float and abs(off) < 1e-12) or (not is_float and off == 0):
             morph_mid = binary.copy()
 
         n, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
-        level_like = np.zeros(src.shape, dtype=np.uint8)
+        level_like = np.zeros(src.shape[:2], dtype=np.uint8)
 
         for i in range(1, n):
             area = float(stats[i, cv2.CC_STAT_AREA])
@@ -124,8 +155,13 @@ def stability_detect(
             hull_a = float(cv2.contourArea(hull))
             solidity = float(area / hull_a) if hull_a > 0 else 0.0
 
-            # Lenient per-level gate: stability decides acceptance later
-            if circ < 0.40 or solidity < 0.55:
+            # Lenient per-level gate: stability decides acceptance later.
+            # 16-bit gel-box may pass irregular outlines; 8-bit stays phone-strict.
+            if gelbox and bit_depth > 8:
+                circ_gate, sol_gate = 0.28, 0.45
+            else:
+                circ_gate, sol_gate = 0.40, 0.55
+            if circ < circ_gate or solidity < sol_gate:
                 continue
 
             cx = float(centroids[i, 0])
@@ -188,7 +224,15 @@ def stability_detect(
         eff_min_circ = min_circ
         if moderate_recall and mean_area >= est_area * 1.4:
             eff_min_circ = min(min_circ, 0.42)
-        if circ < eff_min_circ or sol < min_solidity:
+        # 16-bit gel-box: soft shape score. 8-bit gel-box / phone: hard circ+sol.
+        if gelbox and bit_depth > 8:
+            size_rel = 1.0 - min(1.0, abs(mean_area - est_area) / max(est_area, 1.0))
+            shape_score = 0.35 * circ + 0.35 * sol + 0.30 * max(0.0, size_rel)
+            if shape_score < 0.42 and (circ < eff_min_circ or sol < min_solidity):
+                continue
+            if sol < 0.40:
+                continue
+        elif circ < eff_min_circ or sol < min_solidity:
             continue
         # Consecutive-level bonus: OpenCFU-style recurrence, not just sparse lucky hits.
         # Dense / fuller-moderate merges: ≥2. Sparse and light-moderate: stricter span.
@@ -212,6 +256,8 @@ def stability_detect(
             split_mult = 1.55 if moderate_recall else 2.2
         elif density_mode == "dense":
             split_mult = 2.2
+        if gelbox:
+            split_mult = min(split_mult, 1.7)
         regions.append(
             {
                 "x": float(cx),

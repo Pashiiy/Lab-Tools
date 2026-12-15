@@ -30,7 +30,8 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,png,svg,ico,woff2}'],
         runtimeCaching: [],
-        maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
+        // Sequence Alignment grew the main JS chunk past 3 MB; keep precache enabled.
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
       },
     }),
   ],
