@@ -289,8 +289,10 @@ jobs:
           [[ "$SIZE" -gt 1000000 ]] || { echo "::error::DMG too small ($SIZE bytes)"; exit 1; }
           echo "OK: $DMG ($SIZE bytes)"
 
-          APP="$(find release/mac-arm64 -maxdepth 2 -name 'Benchy.app' -type d | head -1)"
+          # Single-arch electron-builder uses release/mac; dual-arch used release/mac-arm64.
+          APP="$(find release/mac-arm64 release/mac -maxdepth 2 -name 'Benchy.app' -type d 2>/dev/null | head -1)"
           test -d "$APP"
+          echo "Using app bundle: $APP"
           BIN="$APP/Contents/MacOS/Benchy"
           test -f "$BIN"
           FILE_OUT="$(file "$BIN")"
@@ -408,8 +410,10 @@ jobs:
           [[ "$SIZE" -gt 1000000 ]] || { echo "::error::DMG too small ($SIZE bytes)"; exit 1; }
           echo "OK: $DMG ($SIZE bytes)"
 
-          APP="$(find release/mac-x64 -maxdepth 2 -name 'Benchy.app' -type d | head -1)"
+          # Single-arch electron-builder uses release/mac; dual-arch used release/mac-x64.
+          APP="$(find release/mac-x64 release/mac -maxdepth 2 -name 'Benchy.app' -type d 2>/dev/null | head -1)"
           test -d "$APP"
+          echo "Using app bundle: $APP"
           BIN="$APP/Contents/MacOS/Benchy"
           test -f "$BIN"
           FILE_OUT="$(file "$BIN")"
@@ -596,6 +600,27 @@ jobs:
             exit 1
           fi
           find dist-artifacts/reused -type f | sort
+
+      - name: Reuse assets already on the tag's draft/release (resume)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-artifacts/from-release
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "No existing release for $TAG — nothing to resume from."
+            exit 0
+          fi
+          # Prefer already-verified installers on the draft so a later recovery
+          # run does not discard successful platforms.
+          if gh release download "$TAG" -D dist-artifacts/from-release -p 'Benchy-*.dmg' -p 'benchy-Setup-*.exe' 2>/dev/null; then
+            echo "OK: downloaded existing release assets"
+            find dist-artifacts/from-release -type f | sort
+          else
+            echo "No matching installer assets on release $TAG yet."
+          fi
 
       - name: Assemble + validate required installers
         id: assemble
